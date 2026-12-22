@@ -810,8 +810,146 @@ fn quotient_min_words() -> usize {
     std::env::var("P3GPU_QUOTIENT_MIN_WORDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 31)
 }
 
+/// Which main columns each constraint of a compiled quotient program reads, found by following the registers from
+/// the column loads to the accumulator, and how the constraints group into sets of at most S columns: what a quotient
+/// computed one column slice at a time would rebuild (docs/rebuild-on-card.md, step 1). P3GPU_GROUPS=1 prints it for
+/// tables of at least P3GPU_GROUPS_MIN_WIDTH main columns (default 1000).
+fn column_groups(req: &QuotientRequest<'_>) {
+    use p3_batch_stark::gpu_hook::op;
+    let mw = req.main_width;
+    let words = mw.div_ceil(64).max(1);
+    type Set = Vec<u64>;
+    let new = || -> Set { vec![0u64; words] };
+    let or = |a: &mut Set, b: &Set| a.iter_mut().zip(b).for_each(|(x, y)| *x |= *y);
+    let count = |a: &Set| a.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+    let (mut bregs, mut eregs): (Vec<Set>, Vec<Set>) = (Vec::new(), Vec::new());
+    let (mut bnext, mut enext): (Vec<bool>, Vec<bool>) = (Vec::new(), Vec::new());
+    let mut perm_reads = 0usize;
+    let mut cons: Vec<(Set, bool)> = Vec::new();
+    let get = |v: &Vec<Set>, i: u32| v.get(i as usize).cloned().unwrap_or_else(new);
+    let getn = |v: &Vec<bool>, i: u32| v.get(i as usize).copied().unwrap_or(false);
+    let put = |v: &mut Vec<Set>, n: &mut Vec<bool>, i: u32, s: Set, nx: bool| {
+        let i = i as usize;
+        if v.len() <= i {
+            v.resize(i + 1, vec![0u64; words]);
+            n.resize(i + 1, false);
+        }
+        v[i] = s;
+        n[i] = nx;
+    };
+    for ins in req.code.chunks_exact(4) {
+        let (o, dst, a, b) = (ins[0], ins[1], ins[2], ins[3]);
+        match o {
+            op::B_MAIN => {
+                let mut s = new();
+                if (a as usize) < mw {
+                    s[a as usize / 64] |= 1 << (a % 64);
+                }
+                put(&mut bregs, &mut bnext, dst, s, b != 0);
+            }
+            op::B_PREP | op::B_CONST | op::B_FIRST | op::B_LAST | op::B_TRANS => put(&mut bregs, &mut bnext, dst, new(), false),
+            op::B_ADD | op::B_SUB | op::B_MUL => {
+                let mut s = get(&bregs, a);
+                or(&mut s, &get(&bregs, b));
+                let nx = getn(&bnext, a) || getn(&bnext, b);
+                put(&mut bregs, &mut bnext, dst, s, nx);
+            }
+            op::B_NEG => {
+                let (s, nx) = (get(&bregs, a), getn(&bnext, a));
+                put(&mut bregs, &mut bnext, dst, s, nx);
+            }
+            op::E_PERM => {
+                perm_reads += 1;
+                put(&mut eregs, &mut enext, dst, new(), b != 0);
+            }
+            op::E_CONST => put(&mut eregs, &mut enext, dst, new(), false),
+            op::E_FROM_B => {
+                let (s, nx) = (get(&bregs, a), getn(&bnext, a));
+                put(&mut eregs, &mut enext, dst, s, nx);
+            }
+            op::E_ADD | op::E_SUB | op::E_MUL => {
+                let mut s = get(&eregs, a);
+                or(&mut s, &get(&eregs, b));
+                let nx = getn(&enext, a) || getn(&enext, b);
+                put(&mut eregs, &mut enext, dst, s, nx);
+            }
+            op::E_NEG => {
+                let (s, nx) = (get(&eregs, a), getn(&enext, a));
+                put(&mut eregs, &mut enext, dst, s, nx);
+            }
+            op::B_ACC => cons.push((get(&bregs, a), getn(&bnext, a))),
+            op::E_ACC => cons.push((get(&eregs, a), getn(&enext, a))),
+            _ => {}
+        }
+    }
+    let mut all = new();
+    cons.iter().for_each(|(s, _)| or(&mut all, s));
+    let used = count(&all);
+    let sizes: Vec<usize> = cons.iter().map(|(s, _)| count(s)).collect();
+    let max = sizes.iter().copied().max().unwrap_or(0);
+    let mean = sizes.iter().sum::<usize>() as f64 / sizes.len().max(1) as f64;
+    let next = cons.iter().filter(|(_, n)| *n).count();
+    let none = sizes.iter().filter(|&&n| n == 0).count();
+    eprintln!(
+        "column groups: {} constraints over {} of {} main columns ({} read the next row, {} read no main column, {} \
+         permutation loads); columns a constraint: mean {:.1}, max {}",
+        cons.len(), used, mw, next, none, perm_reads, mean, max
+    );
+    let mut hist = std::collections::BTreeMap::<usize, usize>::new();
+    for &n in &sizes {
+        let b = if n <= 8 { n } else { n.next_power_of_two() };
+        *hist.entry(b).or_default() += 1;
+    }
+    eprintln!("column groups: constraints by columns read (up to): {hist:?}");
+    // Best fit: constraints from the widest down, each into the group it widens least, if it stays within S.
+    let mut order: Vec<usize> = (0..cons.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(sizes[i]), cons[i].0.iter().position(|w| *w != 0).unwrap_or(0)));
+    for s_max in [32usize, 64, 128, 256] {
+        let mut groups: Vec<(Set, usize)> = Vec::new();
+        let mut too_wide = 0usize;
+        for &i in &order {
+            let c = &cons[i].0;
+            if sizes[i] == 0 {
+                continue;
+            }
+            if sizes[i] > s_max {
+                too_wide += 1;
+            }
+            let mut best: Option<(usize, usize)> = None;
+            for (g, (gs, gn)) in groups.iter().enumerate() {
+                let added = c.iter().zip(gs).map(|(x, y)| (x & !y).count_ones() as usize).sum::<usize>();
+                if gn + added <= s_max.max(sizes[i]) && best.is_none_or(|(_, b)| added < b) {
+                    best = Some((g, added));
+                    if added == 0 {
+                        break;
+                    }
+                }
+            }
+            match best {
+                Some((g, added)) => {
+                    or(&mut groups[g].0, c);
+                    groups[g].1 += added;
+                }
+                None => groups.push((c.clone(), sizes[i])),
+            }
+        }
+        let total: usize = groups.iter().map(|(_, n)| n).sum();
+        eprintln!(
+            "column groups, at most {s_max} columns a group: {} groups, {} columns rebuilt in all, overlap {:.2} \
+             ({} constraints wider than {s_max} get a group of their own)",
+            groups.len(), total, total as f64 / used.max(1) as f64, too_wide
+        );
+    }
+}
+
 fn quotient_hook(req: &QuotientRequest<'_>) -> Option<Vec<u32>> {
     type EF = p3_field::extension::BinomialExtensionField<F, 8>;
+    if std::env::var_os("P3GPU_GROUPS").is_some() {
+        let min = std::env::var("P3GPU_GROUPS_MIN_WIDTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+        if req.main_width >= min {
+            column_groups(req);
+        }
+    }
     if CPU_ONLY.load(Ordering::Relaxed) {
         return None;
     }
