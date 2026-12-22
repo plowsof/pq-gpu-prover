@@ -372,6 +372,9 @@ fn lde_hook(req: &LdeRequest<'_>) -> Option<Vec<u32>> {
     unsafe { out.set_len(n) };
     copy_out(buf, &mut out);
     cache_put(g.0, &out, dev);
+    if std::env::var_os("P3GPU_STATS").is_some() && t0.elapsed().as_secs_f64() > 0.2 {
+        eprintln!("LDE 2^{} x {} on the card: {:.2} s", h.trailing_zeros(), req.width, t0.elapsed().as_secs_f64());
+    }
     add(&T_LDE, t0);
     LDE_CALLS.fetch_add(1, Ordering::SeqCst);
     Some(out)
@@ -456,6 +459,7 @@ fn lde_sliced(req: &LdeRequest<'_>, h: usize, forced: Option<usize>) -> Option<V
         }
     };
     let slots: Vec<u32> = gs.iter().map(|g| g.0).collect();
+    let t_start = std::time::Instant::now();
     loop {
         match slices(req, h, cw, &slots, st, &mut out) {
             Ok(()) => break,
@@ -476,11 +480,21 @@ fn lde_sliced(req: &LdeRequest<'_>, h: usize, forced: Option<usize>) -> Option<V
         l.push(Leaves { host: out.as_ptr() as usize, words: n, sample: sample(&out), dev: st as usize, rows: big });
     }
     drop(gs);
+    if std::env::var_os("P3GPU_STATS").is_some() {
+        let [g, c, sc] = [&STAGE_T[0], &STAGE_T[1], &STAGE_T[2]].map(|t| t.swap(0, Ordering::Relaxed) as f64 / 1e6);
+        eprintln!(
+            "sliced LDE 2^{} x {w} -> 2^{} rows, slices of {cw}: {:.2} s (busy: gather {g:.2}, card {c:.2}, scatter {sc:.2})",
+            h.trailing_zeros(), big.trailing_zeros(), t_start.elapsed().as_secs_f64()
+        );
+    }
     add(&T_LDE, t0);
     LDE_CALLS.fetch_add(1, Ordering::SeqCst);
     SLICED.fetch_add(1, Ordering::SeqCst);
     Some(out)
 }
+
+// microseconds busy in lde_sliced's three threads: gathering, on the card, scattering
+static STAGE_T: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
 
 /// Ask for transparent huge pages on a big fresh buffer: 512 times fewer first-touch faults as it is filled.
 fn huge_pages(v: &mut [u32]) {
@@ -524,6 +538,7 @@ fn slices(req: &LdeRequest<'_>, h: usize, cw: usize, slots: &[u32], st: *mut u32
             for (i, &(c0, c)) in ranges_g.iter().enumerate() {
                 let Ok(mut b) = empty.recv() else { return };
                 unsafe { b.set_len(h * c) };
+                let t = std::time::Instant::now();
                 let d = SendPtr(b.as_mut_ptr());
                 par_rows(h, |r0, rs| {
                     for r in r0..r0 + rs {
@@ -531,6 +546,7 @@ fn slices(req: &LdeRequest<'_>, h: usize, cw: usize, slots: &[u32], st: *mut u32
                         o.copy_from_slice(&src[r * w + c0..r * w + c0 + c]);
                     }
                 });
+                add(&STAGE_T[0], t);
                 if to_card.send((i, b)).is_err() {
                     return;
                 }
@@ -540,6 +556,7 @@ fn slices(req: &LdeRequest<'_>, h: usize, cw: usize, slots: &[u32], st: *mut u32
         sc.spawn(move || {
             while let Ok(Some((i, buf))) = from_card.recv() {
                 let (c0, c) = ranges_s[i];
+                let t = std::time::Instant::now();
                 let s = SendPtr(buf as *mut u32);
                 par_rows(big, |r0, rs| {
                     for r in r0..r0 + rs {
@@ -548,6 +565,7 @@ fn slices(req: &LdeRequest<'_>, h: usize, cw: usize, slots: &[u32], st: *mut u32
                         o.copy_from_slice(from);
                     }
                 });
+                add(&STAGE_T[2], t);
                 // the card side may be gone already (its last slice handed over): scatter what is left anyway
                 let _ = scattered.send(());
             }
@@ -564,6 +582,7 @@ fn slices(req: &LdeRequest<'_>, h: usize, cw: usize, slots: &[u32], st: *mut u32
                 let _ = slot_free.recv();
                 busy -= 1;
             }
+            let t = std::time::Instant::now();
             let mut buf: *const u32 = std::ptr::null();
             let mut dev: *mut u32 = std::ptr::null_mut();
             let rc = unsafe {
@@ -586,6 +605,7 @@ fn slices(req: &LdeRequest<'_>, h: usize, cw: usize, slots: &[u32], st: *mut u32
                 result = Err(true);
                 break;
             }
+            add(&STAGE_T[1], t);
             let _ = to_scatter.send(Some((i, buf as usize)));
             busy += 1;
         }
