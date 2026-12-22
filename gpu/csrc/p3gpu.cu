@@ -2089,34 +2089,34 @@ FN void b2_half(u32* st, int ia, int ib, int ic, int id, u32 m, bool second) {
     u32 b = rotr32(st[ib] ^ c, r2);
     st[ia] = a; st[ib] = b; st[ic] = c; st[id] = d;
 }
-// One round; with save set, the state after each of its four steps goes to save[0..64].
-FN void b2_round(u32* st, const u32* mv, u32* save) {
+// One round; with save set, the state after each of its four steps goes to save[0..64], word k at save[k * S].
+template <int S = 1> FN void b2_round(u32* st, const u32* mv, u32* save) {
     for (int i = 0; i < 4; i++) b2_half(st, i, 4 + i, 8 + i, 12 + i, mv[2 * i], false);
-    if (save) for (int k = 0; k < 16; k++) save[k] = st[k];
+    if (save) for (int k = 0; k < 16; k++) save[k * S] = st[k];
     for (int i = 0; i < 4; i++) b2_half(st, i, 4 + i, 8 + i, 12 + i, mv[2 * i + 1], true);
-    if (save) for (int k = 0; k < 16; k++) save[16 + k] = st[k];
+    if (save) for (int k = 0; k < 16; k++) save[(16 + k) * S] = st[k];
     for (int i = 0; i < 4; i++)
         b2_half(st, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4, mv[8 + 2 * i], false);
-    if (save) for (int k = 0; k < 16; k++) save[32 + k] = st[k];
+    if (save) for (int k = 0; k < 16; k++) save[(32 + k) * S] = st[k];
     for (int i = 0; i < 4; i++)
         b2_half(st, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4, mv[9 + 2 * i], true);
-    if (save) for (int k = 0; k < 16; k++) save[48 + k] = st[k];
+    if (save) for (int k = 0; k < 16; k++) save[(48 + k) * S] = st[k];
 }
 // The word image of row p of the compression with input inp[28].
-FN void b2_image(const u32* inp, unsigned p, u32* W) {
+template <int S = 1> FN void b2_image(const u32* inp, unsigned p, u32* W) {
     u32 st[16];
     for (int i = 0; i < 8; i++) st[i] = inp[16 + i];
     for (int i = 0; i < 4; i++) { st[8 + i] = IV_AT(i); st[12 + i] = IV_AT(4 + i) ^ inp[24 + i]; }
     u32 mv[16];
     for (unsigned r = 0; r < p; r++) {
         for (int i = 0; i < 16; i++) mv[i] = inp[SIGMA_AT(r, i)];
-        b2_round(st, mv, 0);
+        b2_round<S>(st, mv, 0);
     }
-    for (int k = 0; k < 16; k++) W[IMG_IN + k] = st[k];
+    for (int k = 0; k < 16; k++) W[(IMG_IN + k) * S] = st[k];
     for (int i = 0; i < 16; i++) mv[i] = inp[SIGMA_AT(p, i)];
-    b2_round(st, mv, W + IMG_ROUND);
-    for (int i = 0; i < 16; i++) { W[IMG_M + i] = inp[i]; W[IMG_MV + i] = mv[i]; }
-    for (int i = 0; i < 8; i++) W[IMG_H + i] = inp[16 + i];
+    b2_round<S>(st, mv, W + IMG_ROUND * S);
+    for (int i = 0; i < 16; i++) { W[(IMG_M + i) * S] = inp[i]; W[(IMG_MV + i) * S] = mv[i]; }
+    for (int i = 0; i < 8; i++) W[(IMG_H + i) * S] = inp[16 + i];
     u32 scr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (p == 0) {
         for (int w = 0; w < 4; w++) { scr[w] = inp[24 + w]; scr[4 + w] = inp[w]; }
@@ -2127,12 +2127,12 @@ FN void b2_image(const u32* inp, unsigned p, u32* W) {
     }
     if (p == B2_ROWS - 1)
         for (int i = 0; i < 4; i++) { scr[i] = st[8 + i]; scr[4 + i] = st[i] ^ st[8 + i]; }
-    for (int k = 0; k < 8; k++) W[IMG_SCR + k] = scr[k];
+    for (int k = 0; k < 8; k++) W[(IMG_SCR + k) * S] = scr[k];
     for (int w = 0; w < 8; w++) {
         u32 x = w < 4 ? scr[4 + w] : st[4 + (w - 4)] ^ st[12 + (w - 4)];
-        W[IMG_OUT + w] = inp[16 + w] ^ x;
+        W[(IMG_OUT + w) * S] = inp[16 + w] ^ x;
     }
-    for (int i = 0; i < 28; i++) W[IMG_INP + i] = inp[i];
+    for (int i = 0; i < 28; i++) W[(IMG_INP + i) * S] = inp[i];
 }
 // Column codes: image word << 6 | kind, kind 0..31 a bit, 32 the low half, 33 the high half, 34 zero.
 static unsigned short g_cmap[B2_ROWS][B2_WIDTH];
@@ -2168,28 +2168,45 @@ static void b2_cmap_build(void) {
         }
     }
 }
-FN u32 b2_cell(unsigned short code, const u32* W, u32 one, u32 r2) {
+FN u32 b2_cell(unsigned short code, const u32* W, u32 one, u32 r2, unsigned stride = 1) {
     unsigned kind = code & 63;
-    u32 v = W[code >> 6];
+    u32 v = W[(code >> 6) * stride];
     if (kind < 32) return (v >> kind) & 1 ? one : 0;
     if (kind == 32) return mmul(v & 0xffff, r2);
     if (kind == 33) return mmul(v >> 16, r2);
     return 0;
 }
 #ifdef __CUDACC__
-__global__ void b2_trace_kernel(const u32* in, u64 rows, u32* out, const unsigned short* cmap, u32 one, u32 r2,
-                                unsigned c0 = 0, unsigned cw = B2_WIDTH) {
-    __shared__ u32 img[8][B2_IMG];
+// Each warp makes 32 rows: every lane builds one row's image in shared memory (word k of lane l's at
+// k * B2_WS + l), then the warp writes the rows' cells, neighbouring lanes on neighbouring columns.
+#define B2_WS 33
+#define B2_WARPS 2
+__global__ void __launch_bounds__(32 * B2_WARPS) b2_trace_kernel(const u32* in, u64 rows, u32* out,
+                                                                const unsigned short* cmap, u32 one, u32 r2,
+                                                                unsigned c0 = 0, unsigned cw = B2_WIDTH) {
+    __shared__ u32 sh[B2_WARPS][B2_IMG * B2_WS];
     unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    u64 r = (u64)blockIdx.x * 8 + warp;
-    if (r >= rows) return;
-    u64 op = r / B2_ROWS;
-    unsigned p = (unsigned)(r - op * B2_ROWS);
-    if (lane == 0) b2_image(in + op * 28, p, img[warp]);
+    u32* img = sh[warp];
+    u64 r0 = ((u64)blockIdx.x * B2_WARPS + warp) * 32;
+    if (r0 >= rows) return;
+    u64 r = r0 + lane;
+    if (r < rows) {
+        u64 op = r / B2_ROWS;
+        b2_image<B2_WS>(in + op * 28, (unsigned)(r - op * B2_ROWS), img + lane);
+    }
     __syncwarp();
-    const unsigned short* m = cmap + p * B2_WIDTH + c0;
-    u32* o = out + r * cw;
-    for (unsigned c = lane; c < cw; c += 32) o[c] = b2_cell(m[c], img[warp], one, r2);
+    unsigned nr = rows - r0 < 32 ? (unsigned)(rows - r0) : 32;
+    for (unsigned k = 0; k < nr; k++) {
+        u64 rk = r0 + k;
+        const unsigned short* m = cmap + (unsigned)(rk % B2_ROWS) * B2_WIDTH + c0;
+        u32* o = out + rk * cw;
+        for (unsigned c = lane; c < cw; c += 32) o[c] = b2_cell(m[c], img + k, one, r2, B2_WS);
+    }
+}
+static void b2_trace(cudaStream_t st, const u32* in, u64 rows, u32* out, const unsigned short* cmap, u32 one, u32 r2,
+                     unsigned c0 = 0, unsigned cw = B2_WIDTH) {
+    b2_trace_kernel<<<(unsigned)((rows + 32 * B2_WARPS - 1) / (32 * B2_WARPS)), 32 * B2_WARPS, 0, st>>>(
+        in, rows, out, cmap, one, r2, c0, cw);
 }
 #endif
 
@@ -2229,7 +2246,7 @@ int p3g_blake2s_table(u32 si, const u32* inputs, u64 n_ops, u64 height, unsigned
     h2d_direct(c, din, inputs, n_ops * 28 * 4);
     if (!c->err && height > rows) dzero(c, d + rows * B2_WIDTH, (height - rows) * B2_WIDTH * 4);
     if (!c->err && rows) {
-        b2_trace_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, c->s>>>(din, rows, d, dmap, one, r2);
+        b2_trace(c->s, din, rows, d, dmap, one, r2);
         if (cudaGetLastError() != cudaSuccess) c->err = 1;
     }
     dfree(c, din);
@@ -2525,7 +2542,7 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
         unsigned cw = W - c0 < slice_cols ? W - c0 : slice_cols;
         if (h > rows) dzero(c, tmp + rows * cw, (h - rows) * cw * 4);
         if (rows) {
-            b2_trace_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, c->s>>>(din, rows, tmp, dmap, one, r2, c0, cw);
+            b2_trace(c->s, din, rows, tmp, dmap, one, r2, c0, cw);
             if (cudaGetLastError() != cudaSuccess) c->err = 1;
         }
         step("table slice");
@@ -2665,7 +2682,7 @@ static u32* b2_slice_lde(Slot* c, const B2Src* s, unsigned added, unsigned c0, u
     if (s->h > rows) dzero(c, d + rows * cw, (s->h - rows) * cw * 4);
 #ifdef __CUDACC__
     if (rows && !c->err) {
-        b2_trace_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, c->s>>>(s->din, rows, d, dmap, s->one, s->r2, c0, cw);
+        b2_trace(c->s, s->din, rows, d, dmap, s->one, s->r2, c0, cw);
         if (cudaGetLastError() != cudaSuccess) c->err = 1;
     }
 #else
