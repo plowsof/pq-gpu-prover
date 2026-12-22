@@ -73,6 +73,10 @@ extern "C" {
     fn p3g_blake2s_table(
         slot: u32, inputs: *const u32, n_ops: u64, height: u64, added_bits: u32, one: u32, r2: u32, out: *mut u32,
     ) -> i32;
+    fn p3g_blake2s_lde(
+        slot: u32, inputs: *const u32, n_ops: u64, h: u64, added_bits: u32, shift: u32, g_small: u32, g_big: u32,
+        one: u32, r2: u32, slice_cols: u32, dev_out: *mut *mut u32,
+    ) -> i32;
     fn p3g_reduce(
         slot: u32, h: u64, g: u32, omega: u32, points: *const u32, n_points: u64, alpha_pows: *const u32,
         n_alpha: u64, terms: *const Term, n_terms: u64, frob: *const u32, w: u32, one: u32, out: *mut *const u32,
@@ -1034,29 +1038,42 @@ pub fn blake2s_table_commit(inputs: &[[u32; 28]], height: usize, log_blowup: usi
     let g = SlotGuard::take();
     let one = word(F::ONE);
     let w = BLAKE2S_TABLE_WIDTH;
-    let rc = unsafe {
-        p3g_blake2s_table(
-            g.0, inputs.as_flattened().as_ptr(), inputs.len() as u64, height as u64, log_blowup as u32, one,
-            mont_r2(), std::ptr::null_mut(),
-        )
-    };
-    if rc != 0 {
-        eprintln!("pq-gpu-prover: building the BLAKE2s table on the device failed");
-        return None;
-    }
     let log_h = height.trailing_zeros() as usize;
+    let shift = word(<F as p3_field::Field>::GENERATOR);
+    let g_small = word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h));
+    let g_big = word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h + log_blowup));
     let mut dev: *mut u32 = std::ptr::null_mut();
-    let rc = unsafe {
-        p3g_lde(
-            g.0, std::ptr::null(), height as u64, w as u64, log_blowup as u32, word(<F as p3_field::Field>::GENERATOR),
-            word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h)),
-            word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h + log_blowup)), one,
-            std::ptr::null_mut(), 1, &mut dev,
-        )
-    };
-    if rc != 0 || dev.is_null() {
-        eprintln!("pq-gpu-prover: the extension of the BLAKE2s table on the device failed");
-        return None;
+    // Out of place in column slices (P3GPU_SLICE_COLS, default half the table) where the kernels take this shape;
+    // else the table and its LDE in one buffer.
+    let slice = std::env::var("P3GPU_SLICE_COLS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(984);
+    let sliced = std::env::var_os("P3GPU_TABLE_INPLACE").is_none()
+        && unsafe {
+            p3g_blake2s_lde(
+                g.0, inputs.as_flattened().as_ptr(), inputs.len() as u64, height as u64, log_blowup as u32, shift,
+                g_small, g_big, one, mont_r2(), slice, &mut dev,
+            )
+        } == 0;
+    if !sliced {
+        let rc = unsafe {
+            p3g_blake2s_table(
+                g.0, inputs.as_flattened().as_ptr(), inputs.len() as u64, height as u64, log_blowup as u32, one,
+                mont_r2(), std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            eprintln!("pq-gpu-prover: building the BLAKE2s table on the device failed");
+            return None;
+        }
+        let rc = unsafe {
+            p3g_lde(
+                g.0, std::ptr::null(), height as u64, w as u64, log_blowup as u32, shift, g_small, g_big, one,
+                std::ptr::null_mut(), 1, &mut dev,
+            )
+        };
+        if rc != 0 || dev.is_null() {
+            eprintln!("pq-gpu-prover: the extension of the BLAKE2s table on the device failed");
+            return None;
+        }
     }
     let big = (height << log_blowup) as u64;
     let n_layers = big.trailing_zeros() + 1;

@@ -635,9 +635,61 @@ static const u32* powers(Slot* c, u64 n, u32 base, u32 one) {
 #ifndef NTT_TILE
 #define NTT_TILE 8
 #endif
+#ifndef NTT_REGS
+#define NTT_REGS 1
+#endif
 #ifndef NTT_THREADS
 #define NTT_THREADS 512
 #endif
+
+#ifdef __CUDACC__
+extern "C++" {
+// DIF stages llm = k-1 .. 0 on a shared tile of 2^k rows by NTT_TILE columns, up to three stages per trip through
+// shared memory: a thread takes 2^r rows (spacing 2^(llm_low)) of one column into registers and does r stages there.
+// The twiddle of stage llm at local index kl is tw[((kl << log_s) + lo) << (log_n - 1 - llm - log_s)].
+template <int R>
+__device__ __forceinline__ void tile_round(u32* t, u32 rows, unsigned top, const u32* tw, unsigned log_n,
+                                           unsigned log_s, u64 lo) {
+    unsigned llo = top - R;
+    u32 step = 1u << llo;
+    for (u32 gi = threadIdx.x; gi < (rows >> R) * NTT_TILE; gi += blockDim.x) {
+        u32 cc = gi % NTT_TILE, gg = gi / NTT_TILE;
+        u32 base = ((gg >> llo) << top) | (gg & (step - 1));
+        u32 v[1 << R];
+#pragma unroll
+        for (int q = 0; q < (1 << R); q++) v[q] = t[(base + q * step) * NTT_TILE + cc];
+#pragma unroll
+        for (int st = R - 1; st >= 0; st--) {
+            unsigned llm = llo + st;
+            unsigned log_stride = log_n - 1 - llm - log_s;
+#pragma unroll
+            for (int q = 0; q < (1 << R); q++) {
+                if (q & (1 << st)) continue;
+                u32 i0 = base + q * step;
+                u32 kl = i0 & ((1u << llm) - 1);
+                u32 f = tw[(((u64)kl << log_s) + lo) << log_stride];
+                u32 a = v[q], b = v[q | (1 << st)];
+                v[q] = madd(a, b);
+                v[q | (1 << st)] = mmul(msub(a, b), f);
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < (1 << R); q++) t[(base + q * step) * NTT_TILE + cc] = v[q];
+    }
+}
+__device__ __forceinline__ void tile_stages(u32* t, unsigned k, const u32* tw, unsigned log_n, unsigned log_s, u64 lo) {
+    u32 rows = 1u << k;
+    unsigned top = k;
+    while (top > 0) {
+        if (top >= 3) { tile_round<3>(t, rows, top, tw, log_n, log_s, lo); top -= 3; }
+        else if (top == 2) { tile_round<2>(t, rows, top, tw, log_n, log_s, lo); top = 0; }
+        else { tile_round<1>(t, rows, top, tw, log_n, log_s, lo); top = 0; }
+        __syncthreads();
+    }
+}
+}  // extern "C++"
+#endif
+
 // With tw_src set, the first pass also does the twist (TwistK below) as it loads: row r of the output, in block
 // j = r >> log_h at i = r mod h, is src row bitrev(i) times shift^i g_big^(bitrev(j) i) / h.
 struct TwistSrc {
@@ -680,6 +732,9 @@ __global__ void dif_pass_kernel(u32* x, const u32* tw, unsigned log_n, u64 w, un
         }
     }
     __syncthreads();
+#if NTT_REGS
+    tile_stages(t, k, tw, log_n, log_s, lo);
+#else
     for (unsigned llm = k; llm-- > 0;) {
         u32 lm = 1u << llm;
         const u32* tws = twl + (lm - 1);
@@ -693,6 +748,7 @@ __global__ void dif_pass_kernel(u32* x, const u32* tw, unsigned log_n, u64 w, un
         }
         __syncthreads();
     }
+#endif
     for (u32 e = threadIdx.x; e < rows * NTT_TILE; e += blockDim.x) {
         u32 l = e / NTT_TILE, cc = e % NTT_TILE;
         if (cc < cols) x[(base + ((u64)l << log_s)) * w + c0 + cc] = t[e];
@@ -1527,7 +1583,8 @@ FN u32 b2_cell(unsigned short code, const u32* W, u32 one, u32 r2) {
     return 0;
 }
 #ifdef __CUDACC__
-__global__ void b2_trace_kernel(const u32* in, u64 rows, u32* out, const unsigned short* cmap, u32 one, u32 r2) {
+__global__ void b2_trace_kernel(const u32* in, u64 rows, u32* out, const unsigned short* cmap, u32 one, u32 r2,
+                                unsigned c0 = 0, unsigned cw = B2_WIDTH) {
     __shared__ u32 img[8][B2_IMG];
     unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     u64 r = (u64)blockIdx.x * 8 + warp;
@@ -1536,9 +1593,9 @@ __global__ void b2_trace_kernel(const u32* in, u64 rows, u32* out, const unsigne
     unsigned p = (unsigned)(r - op * B2_ROWS);
     if (lane == 0) b2_image(in + op * 28, p, img[warp]);
     __syncwarp();
-    const unsigned short* m = cmap + p * B2_WIDTH;
-    u32* o = out + r * B2_WIDTH;
-    for (unsigned c = lane; c < B2_WIDTH; c += 32) o[c] = b2_cell(m[c], img[warp], one, r2);
+    const unsigned short* m = cmap + p * B2_WIDTH + c0;
+    u32* o = out + r * cw;
+    for (unsigned c = lane; c < cw; c += 32) o[c] = b2_cell(m[c], img[warp], one, r2);
 }
 #endif
 
@@ -1608,5 +1665,215 @@ int p3g_blake2s_table(u32 si, const u32* inputs, u64 n_ops, u64 height, unsigned
     c->dev_in = d;
     c->dev_big = base;
     return 0;
+}
+}
+
+// ---- the BLAKE2s table's LDE, out of place, a few columns at a time ----
+//
+// The table is made and extended in column slices: each slice's table (h rows) goes to a scratch buffer, gets all
+// but the last pass of its inverse NTT there, and then one kernel (lde_emit_kernel) does the last inverse pass, the
+// twist and the first forward pass of every block, writing the slice's columns of the LDE. A tile of that last
+// inverse pass (2^k consecutive rows) holds exactly the coefficients the first forward pass of a block needs for
+// one group: position t holds coefficient l * S + lo, l = bitrev_k(t), lo = bitrev(chunk), S = h / 2^k. The other
+// forward passes then run over the whole LDE. Nothing is permuted in device memory, and the table never shares
+// the card with a whole copy of itself.
+#ifdef __CUDACC__
+#define EMIT_THREADS 1024
+#define EMIT_PER (NTT_TILE * (1 << NTT_LOG) / EMIT_THREADS)
+// The twist factor of coefficient i = l S + lo in block j is c^i, c = shift g_big^bitrev(j): c^lo (one a tile)
+// times (c^S)^l, which depends on j and l only: tl[j << k | l].
+struct TwistRowsK {
+    u32* tl;
+    const u32* sp;
+    const u32* gp;
+    u64 S, big;
+    unsigned k, added;
+    DEV void operator()(u64 t) const {
+        u64 j = t >> k, l = t & ((1ull << k) - 1), i = l * S;
+        tl[t] = mmul(sp[i], gp[(bitrev(j, added) * i) & (big - 1)]);
+    }
+};
+
+__global__ void __launch_bounds__(EMIT_THREADS) lde_emit_kernel(const u32* tmp, unsigned cw, u32* out, unsigned W, unsigned c0, unsigned log_h,
+                                unsigned k, const u32* itw, const u32* ftw, const u32* sp, const u32* gp,
+                                unsigned added, u32 inv_h, unsigned col_groups, const u32* tl) {
+    extern __shared__ u32 t[];
+    u32 rows = 1u << k;
+    u32 chunk = blockIdx.x / col_groups;
+    unsigned cg = blockIdx.x - chunk * col_groups;
+    unsigned cc0 = cg * NTT_TILE;
+    unsigned cols = cw - cc0 < NTT_TILE ? cw - cc0 : NTT_TILE;
+    unsigned log_S = log_h - k, log_big = log_h + added;
+    u64 h = 1ull << log_h, big = h << added;
+    // load the chunk (rows chunk * 2^k ..), then the last inverse pass: half-sizes 2^(k-1) .. 1, stride 1
+    u64 base = (u64)chunk << k;
+    for (u32 e = threadIdx.x; e < rows * NTT_TILE; e += blockDim.x) {
+        u32 l = e / NTT_TILE, cc = e % NTT_TILE;
+        t[e] = cc < cols ? tmp[(base + l) * cw + cc0 + cc] : 0;
+    }
+    __syncthreads();
+    tile_stages(t, k, itw, log_h, 0, 0);
+    // the coefficients, by natural local index l, in registers (EMIT_PER a thread)
+    u64 lo = bitrev(chunk, log_S);
+    u32 coef[EMIT_PER];
+#pragma unroll
+    for (int q = 0; q < EMIT_PER; q++) {
+        u32 e = threadIdx.x + q * EMIT_THREADS;
+        coef[q] = t[(u32)bitrev(e / NTT_TILE, k) * NTT_TILE + e % NTT_TILE];
+    }
+    for (u64 j = 0; j < (1ull << added); j++) {
+        __syncthreads();
+        u64 jr = bitrev(j, added);
+        u32 a = mmul(mmul(sp[lo], gp[(jr * lo) & (big - 1)]), inv_h);
+        const u32* tlj = tl + (j << k);
+#pragma unroll
+        for (int q = 0; q < EMIT_PER; q++) {
+            u32 e = threadIdx.x + q * EMIT_THREADS;
+            t[e] = mmul(coef[q], mmul(a, tlj[e / NTT_TILE]));
+        }
+        __syncthreads();
+        // the first forward pass of block j: half-sizes 2^(k-1) S .. S
+        tile_stages(t, k, ftw, log_big, log_S, lo);
+        for (u32 e = threadIdx.x; e < rows * NTT_TILE; e += blockDim.x) {
+            u32 l = e / NTT_TILE, cc = e % NTT_TILE;
+            if (cc < cols) out[(j * h + ((u64)l << log_S) + lo) * W + c0 + cc0 + cc] = t[e];
+        }
+    }
+}
+
+// DIF passes of an NTT of size n with half-sizes from 2^log_top down, `stages` of them, in place.
+static void dif_passes(Slot* c, u32* d, u64 n, u64 w, const u32* dtw, unsigned log_top, unsigned stages) {
+    unsigned log_n = ilog2(n);
+    unsigned passes = (stages + NTT_LOG - 1) / NTT_LOG;
+    unsigned col_groups = (unsigned)((w + NTT_TILE - 1) / NTT_TILE);
+    TwistSrc src = {0, 0, 0, 0, 0, 0};
+    while (stages > 0 && !c->err) {
+        unsigned k = (stages + passes - 1) / passes;
+        u64 blocks = (n >> k) * col_groups;
+        unsigned threads = (1u << k) * NTT_TILE / 2 < NTT_THREADS ? (1u << k) * NTT_TILE / 2 : NTT_THREADS;
+        dif_pass_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * (NTT_TILE + 1), c->s>>>(d, dtw, log_n, w,
+                                                                                                 log_top, k, col_groups,
+                                                                                                 src, 0);
+        if (cudaGetLastError() != cudaSuccess) c->err = 1;
+        log_top -= k;
+        stages -= k;
+        passes--;
+    }
+}
+#endif
+
+extern "C" {
+// The LDE of the BLAKE2s table of n_ops compressions (as p3g_blake2s_table), made out of place in column slices
+// of at most slice_cols columns, left on the device: *dev_out, (h << added_bits) rows by B2_WIDTH, bit-reversed
+// row order, as p3g_lde with keep. Non-zero on failure.
+int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_bits, u32 shift, u32 g_small,
+                    u32 g_big, u32 one, u32 r2, unsigned slice_cols, u32** dev_out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    *dev_out = 0;
+#ifdef __CUDACC__
+    static std::once_flag once;
+    std::call_once(once, b2_cmap_build);
+    static unsigned short* dmap = 0;
+    static std::mutex mu;
+    {
+        std::lock_guard<std::mutex> g(mu);
+        if (!dmap) {
+            if (cudaMalloc(&dmap, sizeof(g_cmap)) != cudaSuccess) { cudaGetLastError(); return 1; }
+            cudaMemcpy(dmap, g_cmap, sizeof(g_cmap), cudaMemcpyHostToDevice);
+        }
+    }
+    static const int prof = getenv("P3GPU_PROFILE") != 0;
+    double p0 = prof ? now_s() : 0;
+    unsigned log_h = ilog2(h);
+    u64 rows = n_ops * B2_ROWS, big = h << added_bits;
+    if (rows > h || log_h < 1) return 1;
+    const unsigned W = B2_WIDTH;
+    slice_cols = (slice_cols + NTT_TILE - 1) / NTT_TILE * NTT_TILE;
+    if (slice_cols == 0 || slice_cols > W) slice_cols = W;
+    // passes: the first forward pass and the last inverse pass have k stages
+    unsigned passes = (log_h + NTT_LOG - 1) / NTT_LOG;
+    unsigned k = (log_h + passes - 1) / passes;
+    u32 hm = one;
+    for (unsigned i = 0; i < log_h; i++) hm = madd(hm, hm);
+    u32 inv_h = mpow(hm, (u64)P - 2, one);
+    const u32* itw = powers(c, h / 2, mpow(g_small, h - 1, one), one);
+    const u32* sp = c->err ? 0 : powers(c, h, shift, one);
+    const u32* gp = c->err ? 0 : powers(c, big, g_big, one);
+    u32* out = (u32*)dalloc(c, big * W * 4);
+    u32* tmp = (u32*)dalloc(c, h * slice_cols * 4);
+    static const int prof2 = getenv("P3GPU_PROFILE_STEPS") != 0;
+    double q0 = 0;
+    auto step = [&](const char* what) {
+        if (!prof2) return;
+        dsync(c);
+        double q1 = now_s();
+        if (q0) fprintf(stderr, "    %s: %.4f s\n", what, q1 - q0);
+        q0 = q1;
+    };
+    step("");
+    u32* din = (u32*)dalloc(c, (n_ops ? n_ops : 1) * 28 * 4);
+    h2d_direct(c, din, inputs, n_ops * 28 * 4);
+    step("inputs to the card");
+    u32* tl = (u32*)dalloc(c, ((u64)1 << (added_bits + k)) * 4);
+    if (!c->err) {
+        TwistRowsK trk = {tl, sp, gp, h >> k, big, k, added_bits};
+        launch(c, trk, (u64)1 << (added_bits + k));
+    }
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(lde_emit_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (4 << NTT_LOG) * NTT_TILE);
+        attr = true;
+    }
+    for (unsigned c0 = 0; c0 < W && !c->err; c0 += slice_cols) {
+        unsigned cw = W - c0 < slice_cols ? W - c0 : slice_cols;
+        if (h > rows) dzero(c, tmp + rows * cw, (h - rows) * cw * 4);
+        if (rows) {
+            b2_trace_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, c->s>>>(din, rows, tmp, dmap, one, r2, c0, cw);
+            if (cudaGetLastError() != cudaSuccess) c->err = 1;
+        }
+        step("table slice");
+        // the inverse NTT's passes but the last
+        if (log_h > k) dif_passes(c, tmp, h, cw, itw, log_h - 1, log_h - k);
+        step("inverse passes but the last");
+        unsigned col_groups = (cw + NTT_TILE - 1) / NTT_TILE;
+        u64 blocks = (h >> k) * col_groups;
+        if (k != NTT_LOG) {  // the kernel's registers assume full tiles; smaller tables take the in-place path
+            c->err = 1;
+            break;
+        }
+        unsigned threads = EMIT_THREADS;
+        lde_emit_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * NTT_TILE, c->s>>>(
+            tmp, cw, out, W, c0, log_h, k, itw, gp, sp, gp, added_bits, inv_h, col_groups, tl);
+        step("fused pass");
+        // Waiting for each slice keeps runs steady: queued back to back, about half the processes ran this phase at
+        // half speed (0.20 s instead of 0.11 s), for reasons not found yet.
+        dsync(c);
+        cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            if (prof) fprintf(stderr, "p3gpu blake2s lde: %s\n", cudaGetErrorString(e));
+            c->err = 1;
+        }
+    }
+    dfree(c, din);
+    dfree(c, tmp);
+    dfree(c, tl);
+    dsync(c);
+    double p1 = prof ? now_s() : 0;
+    // the other forward passes, over every block
+    if (!c->err && log_h > k) dif_passes(c, out, big, W, gp, log_h - 1 - k, log_h - k);
+    dsync(c);
+    if (prof)
+        fprintf(stderr, "p3gpu blake2s lde 2^%u x %u, %u-column slices: table + inverse + first forward %.3f s, "
+                        "other forward passes %.3f s\n", log_h, W, slice_cols, p1 - p0, now_s() - p1);
+    if (c->err) { dfree(c, out); return 1; }
+    *dev_out = out;
+    return 0;
+#else
+    (void)inputs; (void)n_ops; (void)h; (void)added_bits; (void)shift; (void)g_small; (void)g_big; (void)one;
+    (void)r2; (void)slice_cols;
+    return 1;  // the CPU build uses p3g_blake2s_table and p3g_lde
+#endif
 }
 }
