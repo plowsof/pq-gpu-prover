@@ -57,6 +57,32 @@ pub struct OpenHooks {
     pub reduce: fn(&ReduceRequest<'_>) -> Option<Vec<u32>>,
 }
 
+/// Hooks that take a share of the opening's sums over matrices left in host memory, while the CPU does the rest:
+/// the device takes the last `split(height, width)` rows of a matrix (0: none).
+pub struct HostOpenHooks {
+    pub split: fn(usize, usize) -> usize,
+    /// For each point p: `out[p][i] = sum_j weights[p][j] * m[j][i]` over the rows given (row-major, `width` words a
+    /// row; `weights[p]` one extension value a row). `weights.len() * width` extension values.
+    pub dot: fn(&[u32], usize, &[&[u32]]) -> Option<Vec<u32>>,
+    /// `out[j] = sum_i alpha[i] * m[j][i]` for every row given; `alpha`: `width` extension values. One extension value
+    /// a row.
+    pub compress: fn(&[u32], usize, &[u32]) -> Option<Vec<u32>>,
+}
+
+static HOST_HOOKS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_host_open_hooks(hooks: Option<&'static HostOpenHooks>) {
+    HOST_HOOKS.store(hooks.map_or(0, |h| h as *const HostOpenHooks as usize), Ordering::SeqCst);
+}
+
+pub(crate) fn host_hooks() -> Option<&'static HostOpenHooks> {
+    match HOST_HOOKS.load(Ordering::SeqCst) {
+        0 => None,
+        // Only ever stored from a &'static HostOpenHooks.
+        p => Some(unsafe { &*(p as *const HostOpenHooks) }),
+    }
+}
+
 static HOOKS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_open_hooks(hooks: Option<&'static OpenHooks>) {

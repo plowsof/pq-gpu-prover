@@ -1756,6 +1756,112 @@ int p3g_bary(u32 si, const u32* m, u64 width, u64 n, u32 g, u32 omega, const u32
     return c->err;
 }
 
+// ---- opening sums over rows of matrices left in host memory (p3-fri's gpu_hook::HostOpenHooks) ----
+//
+// The PCS gives the device the last rows of a big matrix and sums the rest on the CPU at the same time; these
+// stream the rows through the card in pieces (contiguous, through the stage buffers) and return the device's share.
+
+// acc[i] += src[i], n extension values
+struct ExtAddK {
+    const u32* src;
+    u32* acc;
+    DEV void operator()(u64 t) const { acc[t] = madd(acc[t], src[t]); }
+};
+
+// s[j] = sum_i alpha[i] * m[j][i]
+struct CompressK {
+    const u32* m;
+    u64 width;
+    const u32* alpha;
+    u32* s;
+    DEV void operator()(u64 j) const {
+        const u32* row = m + j * width;
+        u32 acc[QD];
+        for (int k = 0; k < QD; k++) acc[k] = 0;
+        for (u64 i = 0; i < width; i++) {
+            u32 f = row[i];
+            for (int k = 0; k < QD; k++) acc[k] = madd(acc[k], mmul(alpha[i * QD + k], f));
+        }
+        for (int k = 0; k < QD; k++) s[j * QD + k] = acc[k];
+    }
+};
+
+static u64 host_piece_rows(u64 rows, u64 width) {
+    u64 r = ((u64)256 << 20) / (width * 4);
+    if (r < BARY_CHUNK) r = BARY_CHUNK;
+    r = r / BARY_CHUNK * BARY_CHUNK;
+    return r < rows ? r : rows;
+}
+
+// For np points: out[p][i] = sum over the rows j of a host matrix (row-major, width words) of weights[p][j] * m[j][i],
+// weights[p] being rows extension values in host memory. np * width extension values into out (host).
+int p3g_host_dot(u32 si, const u32* m, u64 rows, u64 width, const u32* const* weights, u32 np, u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    u64 pr = host_piece_rows(rows, width);
+    u64 chunks = (pr + BARY_CHUNK - 1) / BARY_CHUNK;
+    u32* dw = (u32*)dalloc(c, (u64)np * rows * QD * 4);
+    for (u32 p = 0; p < np && !c->err; p++) h2d(c, dw + (u64)p * rows * QD, weights[p], rows * QD * 4);
+    u32* dm[2] = {(u32*)dalloc(c, pr * width * 4), (u32*)dalloc(c, pr * width * 4)};
+    u32* partial = (u32*)dalloc(c, chunks * width * QD * 4);
+    u32* sums = (u32*)dalloc(c, width * QD * 4);
+    u32* acc = (u32*)dalloc(c, (u64)np * width * QD * 4);
+    dzero(c, acc, (u64)np * width * QD * 4);
+    int k = 0;
+    for (u64 r0 = 0; r0 < rows && !c->err; r0 += pr, k ^= 1) {
+        u64 n = rows - r0 < pr ? rows - r0 : pr;
+        h2d(c, dm[k], m + r0 * width, n * width * 4);
+        u64 ch = (n + BARY_CHUNK - 1) / BARY_CHUNK;
+        for (u32 p = 0; p < np && !c->err; p++) {
+            BaryPartialK pk = {dm[k], width, n, dw + ((u64)p * rows + r0) * QD, partial};
+            launch(c, pk, ch * width);
+            BarySumK sk = {partial, width, ch, sums};
+            launch(c, sk, width);
+            ExtAddK ak = {sums, acc + (u64)p * width * QD};
+            launch(c, ak, width * QD);
+        }
+    }
+    d2h(c, out, acc, (u64)np * width * QD * 4);
+    dsync(c);
+    dfree(c, dw);
+    dfree(c, dm[0]);
+    dfree(c, dm[1]);
+    dfree(c, partial);
+    dfree(c, sums);
+    dfree(c, acc);
+    c->t[14] += now_s() - t0;
+    return c->err;
+}
+
+// out[j] = sum_i alpha[i] * m[j][i] for every row j of a host matrix (row-major, width words); alpha: width extension
+// values. rows extension values into out (host).
+int p3g_host_compress(u32 si, const u32* m, u64 rows, u64 width, const u32* alpha, u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    u64 pr = host_piece_rows(rows, width);
+    u32* da = (u32*)dalloc(c, width * QD * 4);
+    h2d(c, da, alpha, width * QD * 4);
+    u32* dm[2] = {(u32*)dalloc(c, pr * width * 4), (u32*)dalloc(c, pr * width * 4)};
+    u32* ds = (u32*)dalloc(c, rows * QD * 4);
+    int k = 0;
+    for (u64 r0 = 0; r0 < rows && !c->err; r0 += pr, k ^= 1) {
+        u64 n = rows - r0 < pr ? rows - r0 : pr;
+        h2d(c, dm[k], m + r0 * width, n * width * 4);
+        CompressK ck = {dm[k], width, da, ds + r0 * QD};
+        launch(c, ck, n);
+    }
+    d2h(c, out, ds, rows * QD * 4);
+    dsync(c);
+    dfree(c, da);
+    dfree(c, dm[0]);
+    dfree(c, dm[1]);
+    dfree(c, ds);
+    c->t[15] += now_s() - t0;
+    return c->err;
+}
+
 // One term of a reduced opening (p3-fri's gpu_hook::ReduceTerm).
 struct Term {
     const u32* m;

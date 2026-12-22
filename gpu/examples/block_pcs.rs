@@ -115,10 +115,12 @@ fn main() {
                 h = h.rotate_left(5) ^ (*c).to_unique_u64_hack();
             }
         }
+        // FRI's commitments and final polynomial, which depend on every opening sum, as one number
+        let ph = format!("{:?} {:?}", proof.commit_phase_commits, proof.final_poly).bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
         drop(proof);
         let r: Vec<f64> = c1.iter().zip(c0).map(|(a, b)| a - b).collect();
         println!(
-            "{mode} run {rep}: commit {commit:.2} s, open {open:.2} s, free {free:.2} s; root {:02x}{:02x}{:02x}{:02x}, opened values {h:016x}",
+            "{mode} run {rep}: commit {commit:.2} s, open {open:.2} s, free {free:.2} s; root {:02x}{:02x}{:02x}{:02x}, opened values {h:016x}, proof {ph:016x}",
             root.as_ref()[0][0], root.as_ref()[0][1], root.as_ref()[0][2], root.as_ref()[0][3]
         );
         // seconds summed over slots (csrc/p3gpu.cu's timers)

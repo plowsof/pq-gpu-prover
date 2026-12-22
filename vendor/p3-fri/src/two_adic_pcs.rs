@@ -714,6 +714,11 @@ where
                         // uniquely identifies the polynomial.
                         let h = mat.height() >> self.fri.log_blowup;
 
+                        // Added in this copy: a device takes a share of the rows (crate::gpu_hook::HostOpenHooks).
+                        if let Some(v) = self.host_bary(mat, h, points_for_mat, &adjusted_weights) {
+                            return v;
+                        }
+
                         // `subgroup` and `mat` are both in bit-reversed order, so we can truncate.
                         let (low_coset, _) = mat.split_rows(h);
 
@@ -835,6 +840,10 @@ where
                 // Compute the evaluations of `first_alpha_pow_offset * Mred(x)` where
                 // `Mred(x) = f_0(x) + alpha*f_1(x) + ...`
                 let mat_compressed = debug_span!("compress mat").in_scope(|| {
+                    // Added in this copy: a device takes a share of the rows (crate::gpu_hook::HostOpenHooks).
+                    if let Some(v) = Self::host_compress(mat, alpha, first_alpha_pow_offset, &offset_alpha_powers) {
+                        return v;
+                    }
                     // This will be reused for all points z which M is opened at so we collect into a vector.
                     mat.rowwise_packed_dot_product::<Challenge>(&offset_alpha_powers)
                         .collect::<Vec<_>>()
@@ -1109,6 +1118,136 @@ where
         quotient_domain: Self::Domain,
     ) -> PeriodicLdeTable<Val> {
         build_periodic_lde_table_two_adic(&self.dft, periodic_cols, &trace_domain, &quotient_domain)
+    }
+}
+
+/// Added in this copy (pq-zk/vendor): the opening's sums over the last rows of big matrices on a device, the rest
+/// on the CPU at the same time (crate::gpu_hook::HostOpenHooks). Field arithmetic is exact, so the two shares add up
+/// to what the CPU alone computes.
+impl<Val, Dft, InputMmcs, FriMmcs> TwoAdicFriPcs<Val, Dft, InputMmcs, FriMmcs>
+where
+    Val: TwoAdicField,
+{
+    /// The rows the device takes: 0 unless hooks are set, the field is 32-bit and the matrix big.
+    fn host_split<Challenge: ExtensionField<Val>>(rows: usize, width: usize) -> usize {
+        let Some(hooks) = crate::gpu_hook::host_hooks() else { return 0 };
+        if size_of::<Val>() != 4 || size_of::<Challenge>() != 4 * Challenge::DIMENSION || width == 0 {
+            return 0;
+        }
+        (hooks.split)(rows, width).min(rows)
+    }
+
+    fn words<T>(v: &[T]) -> &[u32] {
+        // Callers checked that T is a 32-bit field or an extension of one, stored as its coefficients.
+        unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u32>(), v.len() * size_of::<T>() / 4) }
+    }
+
+    /// Every column of the first `h` rows of `mat` at each point, as `interpolate_coset_with_precomputation` gives it,
+    /// with the device summing the last rows.
+    fn host_bary<Challenge: ExtensionField<Val>>(
+        &self,
+        mat: &p3_matrix::dense::RowMajorMatrixView<'_, Val>,
+        h: usize,
+        points: &[Challenge],
+        adjusted_weights: &LinearMap<Challenge, Vec<Challenge>>,
+    ) -> Option<Vec<Vec<Challenge>>> {
+        let w = mat.width();
+        let k = Self::host_split::<Challenge>(h, w);
+        if k == 0 || points.is_empty() {
+            return None;
+        }
+        let hooks = crate::gpu_hook::host_hooks()?;
+        let a = h - k;
+        let adj: Vec<&[Challenge]> = points.iter().map(|p| &adjusted_weights.get(p).unwrap()[..h]).collect();
+        let weights: Vec<&[u32]> = adj.iter().map(|v| Self::words(&v[a..])).collect();
+        let dev_rows = Self::words(&mat.values[a * w..h * w]);
+        let (dev, cpu) = p3_maybe_rayon::prelude::join(
+            || (hooks.dot)(dev_rows, w, &weights),
+            || {
+                let (top, _) = mat.split_rows(a);
+                adj.iter().map(|v| if a == 0 { Challenge::zero_vec(w) } else { top.columnwise_dot_product(&v[..a]) }).collect::<Vec<_>>()
+            },
+        );
+        let dev = match dev {
+            Some(d) if d.len() == points.len() * w * Challenge::DIMENSION => d,
+            // The device could not: its rows on the CPU too.
+            _ => {
+                let (_, bottom) = mat.split_rows(a);
+                let (bottom, _) = bottom.split_rows(k);
+                adj.iter()
+                    .flat_map(|v| bottom.columnwise_dot_product(&v[a..]))
+                    .flat_map(|e: Challenge| e.as_basis_coefficients_slice().iter().map(|x| Self::words(core::slice::from_ref(x))[0]).collect::<Vec<_>>())
+                    .collect()
+            }
+        };
+        let log_height = log2_strict_usize(h);
+        let d = Challenge::DIMENSION;
+        Some(
+            points
+                .iter()
+                .zip(cpu)
+                .enumerate()
+                .map(|(pi, (&point, cpu))| {
+                    // as interpolate_coset_with_precomputation scales its sums
+                    let z_pow_n = point.exp_power_of_2(log_height);
+                    let g_pow_n = Val::GENERATOR.exp_power_of_2(log_height);
+                    let denom_inv = g_pow_n.mul_2exp_u64(log_height as u64).inverse();
+                    let scaling_factor = point * (z_pow_n - g_pow_n) * denom_inv;
+                    cpu.into_iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let off = (pi * w + i) * d;
+                            let e = Challenge::from_basis_coefficients_fn(|j| {
+                                // Val is one u32, checked in host_split.
+                                unsafe { core::mem::transmute_copy::<u32, Val>(&dev[off + j]) }
+                            });
+                            (c + e) * scaling_factor
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
+    /// `mat.rowwise_packed_dot_product(offset_alpha_powers)` collected, with the device taking the last rows.
+    fn host_compress<Challenge: ExtensionField<Val>>(
+        mat: &p3_matrix::dense::RowMajorMatrixView<'_, Val>,
+        alpha: Challenge,
+        offset: Challenge,
+        offset_alpha_powers: &[Challenge::ExtensionPacking],
+    ) -> Option<Vec<Challenge>> {
+        let (h, w) = (mat.height(), mat.width());
+        let k = Self::host_split::<Challenge>(h, w);
+        if k == 0 {
+            return None;
+        }
+        let hooks = crate::gpu_hook::host_hooks()?;
+        let a = h - k;
+        let alphas: Vec<Challenge> = alpha.powers().take(w).map(|x| x * offset).collect();
+        let dev_rows = Self::words(&mat.values[a * w..]);
+        let (dev, mut cpu) = p3_maybe_rayon::prelude::join(
+            || (hooks.compress)(dev_rows, w, Self::words(&alphas)),
+            || {
+                if a == 0 {
+                    Vec::new()
+                } else {
+                    mat.split_rows(a).0.rowwise_packed_dot_product::<Challenge>(offset_alpha_powers).collect::<Vec<_>>()
+                }
+            },
+        );
+        match dev {
+            Some(d) if d.len() == k * Challenge::DIMENSION => {
+                cpu.extend(d.chunks_exact(Challenge::DIMENSION).map(|c| {
+                    // Val is one u32, checked in host_split.
+                    Challenge::from_basis_coefficients_fn(|j| unsafe { core::mem::transmute_copy::<u32, Val>(&c[j]) })
+                }));
+            }
+            _ => {
+                let bottom = mat.split_rows(a).1;
+                cpu.extend(bottom.rowwise_packed_dot_product::<Challenge>(offset_alpha_powers).collect::<Vec<_>>());
+            }
+        }
+        Some(cpu)
     }
 }
 

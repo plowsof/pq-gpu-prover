@@ -49,6 +49,8 @@ extern "C" {
     ) -> i32;
     fn p3g_mem_free() -> u64;
     fn p3g_qpin(slot: u32, words: u64) -> *mut u32;
+    fn p3g_host_dot(slot: u32, m: *const u32, rows: u64, width: u64, weights: *const *const u32, np: u32, out: *mut u32) -> i32;
+    fn p3g_host_compress(slot: u32, m: *const u32, rows: u64, width: u64, alpha: *const u32, out: *mut u32) -> i32;
     fn p3g_give_leaves(slot: u32, leaves: *mut u32);
     fn p3g_absorb(slot: u32, m: *const u32, rows: u64, cw: u64, c0: u64, w: u64, st: *mut u32) -> i32;
     fn p3g_lde(
@@ -279,6 +281,9 @@ pub fn enable() {
     p3_dft::gpu_hook::set_release_hook(Some(release_later));
     set_tree_hook(Some(tree_hook));
     set_quotient_hook(Some(quotient_hook));
+    if std::env::var("P3GPU_OPEN_SHARE").map_or(true, |v| v != "0") {
+        p3_fri::gpu_hook::set_host_open_hooks(Some(&HOST_OPEN_HOOKS));
+    }
 }
 
 /// Back to Plonky3's CPU code.
@@ -286,6 +291,7 @@ pub fn disable() {
     RESIDENT_ON.store(false, Ordering::SeqCst);
     p3_merkle_tree::device::set_device_hooks(None);
     p3_fri::gpu_hook::set_open_hooks(None);
+    p3_fri::gpu_hook::set_host_open_hooks(None);
     p3_fri::gpu_hook::set_release_hook(None);
     p3_batch_stark::gpu_hook::set_commit_quotient_evals(false);
     set_lde_hook(None);
@@ -952,6 +958,78 @@ fn quotient_streamed(req: &QuotientRequest<'_>, src: &dyn p3_batch_stark::gpu_ho
     Q_CALLS.fetch_add(1, Ordering::SeqCst);
     Some(out)
 }
+
+// ---- the opening's sums over big matrices in host memory: a share of the rows on the card (vendor p3-fri) ----
+
+static OPEN_ROWS: AtomicUsize = AtomicUsize::new(0);
+static T_OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Rows of opening sums done on the card, and the seconds it took (summed over calls).
+pub fn open_share() -> (usize, f64) {
+    (OPEN_ROWS.load(Ordering::Relaxed), T_OPEN.load(Ordering::Relaxed) as f64 / 1e6)
+}
+
+/// The card takes this share of the rows of matrices of at least 2^28 words (P3GPU_OPEN_MIN_WORDS; P3GPU_OPEN_SHARE,
+/// in percent, default 40): it streams them over PCIe while the CPU sums the rest from memory.
+fn open_split(rows: usize, width: usize) -> usize {
+    let min = std::env::var("P3GPU_OPEN_MIN_WORDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 28);
+    if CPU_ONLY.load(Ordering::Relaxed) || rows * width < min {
+        return 0;
+    }
+    let pct = std::env::var("P3GPU_OPEN_SHARE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(40).min(100);
+    (rows * pct / 100) / 1024 * 1024
+}
+
+fn open_dot(m: &[u32], width: usize, weights: &[&[u32]]) -> Option<Vec<u32>> {
+    let rows = m.len() / width;
+    if weights.iter().any(|w| w.len() != rows * 8) {
+        return None;
+    }
+    let g = SlotGuard::take();
+    let t0 = std::time::Instant::now();
+    let mut out = vec![0u32; weights.len() * width * 8];
+    let ptrs: Vec<*const u32> = weights.iter().map(|w| w.as_ptr()).collect();
+    let rc = unsafe { p3g_host_dot(g.0, m.as_ptr(), rows as u64, width as u64, ptrs.as_ptr(), ptrs.len() as u32, out.as_mut_ptr()) };
+    drop(g);
+    if rc != 0 {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    open_note("dot", rows, width, t0);
+    Some(out)
+}
+
+fn open_compress(m: &[u32], width: usize, alpha: &[u32]) -> Option<Vec<u32>> {
+    let rows = m.len() / width;
+    if alpha.len() != width * 8 {
+        return None;
+    }
+    let g = SlotGuard::take();
+    let t0 = std::time::Instant::now();
+    let mut out = vec![0u32; rows * 8];
+    let rc = unsafe { p3g_host_compress(g.0, m.as_ptr(), rows as u64, width as u64, alpha.as_ptr(), out.as_mut_ptr()) };
+    drop(g);
+    if rc != 0 {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    open_note("compress", rows, width, t0);
+    Some(out)
+}
+
+fn open_note(what: &str, rows: usize, width: usize, t0: std::time::Instant) {
+    OPEN_ROWS.fetch_add(rows, Ordering::Relaxed);
+    add(&T_OPEN, t0);
+    if std::env::var_os("P3GPU_STATS").is_some() {
+        eprintln!(
+            "opening {what}: {rows} rows x {width} on the card: {:.2} s (ended at {:.2})",
+            t0.elapsed().as_secs_f64(), clock_us() as f64 / 1e6
+        );
+    }
+}
+
+static HOST_OPEN_HOOKS: p3_fri::gpu_hook::HostOpenHooks =
+    p3_fri::gpu_hook::HostOpenHooks { split: open_split, dot: open_dot, compress: open_compress };
 
 // ---- matrices kept on the device: LDEs committed there, opened there (vendor p3-merkle-tree, p3-fri) ----
 
