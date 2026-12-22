@@ -1330,8 +1330,29 @@ pub fn rebuild_stats() -> (usize, u64, f64) {
     (REBUILT_COMMITS.load(Ordering::Relaxed), passes, secs)
 }
 
-fn rebuild_cols() -> u32 {
-    REBUILD_COLS.load(Ordering::Relaxed) as u32
+/// Columns a slice for a pass over a rebuilt table: as many as fit in the device memory free now (a slice and its
+/// extension at once), less `extra` bytes the pass holds besides, and at most P3GPU_REBUILD_COLS.
+fn pass_cols(s: &B2Src, extra: usize) -> u32 {
+    let free = unsafe { p3g_mem_free() } as usize;
+    let per_col = (s.h as usize + ((s.h as usize) << s.added_bits)) * 4;
+    let room = (free / 10 * 8).saturating_sub(extra + (768 << 20));
+    ((room / per_col.max(1)) / 16 * 16).clamp(16, REBUILD_COLS.load(Ordering::Relaxed).max(16)) as u32
+}
+
+/// Runs a pass at `cols` columns a slice, and again at half as many each time it fails (out of device memory, say).
+fn with_cols(mut cols: u32, mut pass: impl FnMut(u32) -> bool) -> bool {
+    loop {
+        if pass(cols) {
+            return true;
+        }
+        if cols <= 16 {
+            return false;
+        }
+        cols = (cols / 2).max(16) / 16 * 16;
+        if std::env::var_os("P3GPU_STATS").is_some() {
+            eprintln!("pq-gpu-prover: a pass over a rebuilt table failed; again with {cols}-column slices");
+        }
+    }
 }
 
 fn from_word(x: u32) -> F {
@@ -1521,7 +1542,8 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
     }
     // The leaf layer's digests of a rebuilt table, which the tree below takes as given.
     if let Some(s) = req.layers[0].matrices.first().and_then(|&m| srcs[m]) {
-        if unsafe { p3g_b2_leaves(g.0, &s, rebuild_cols()) } != 0 {
+        let big = (s.h as usize) << s.added_bits;
+        if !with_cols(pass_cols(&s, big * TD * 4), |c| unsafe { p3g_b2_leaves(g.0, &s, c) } == 0) {
             return fail(&devs, &srcs);
         }
     }
@@ -1641,7 +1663,10 @@ fn dev_rows(handle: u64, req: &[(usize, usize)], out: &mut [u32]) -> bool {
     const W: usize = BLAKE2S_TABLE_WIDTH;
     for (s, rows, offs) in &p.rebuilt {
         let mut tmp = vec![0u32; rows.len() * W];
-        if unsafe { p3g_b2_rows(g.0, s, rebuild_cols(), rows.as_ptr(), rows.len() as u64, tmp.as_mut_ptr()) } != 0 {
+        let ok = with_cols(pass_cols(s, rows.len() * W * 12), |c| unsafe {
+            p3g_b2_rows(g.0, s, c, rows.as_ptr(), rows.len() as u64, tmp.as_mut_ptr())
+        } == 0);
+        if !ok {
             return false;
         }
         for (i, &off) in offs.iter().enumerate() {
@@ -1685,7 +1710,7 @@ fn dev_download(handle: u64, mat: usize, out: &mut [u32]) -> bool {
     DEV_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
     let g = SlotGuard::take();
     if let Some(s) = mat_src(handle, mat) {
-        return unsafe { p3g_b2_download(g.0, &s, rebuild_cols(), out.as_mut_ptr()) } == 0;
+        return with_cols(pass_cols(&s, 0), |c| unsafe { p3g_b2_download(g.0, &s, c, out.as_mut_ptr()) } == 0);
     }
     let mut buf: *const u32 = std::ptr::null();
     let rc = unsafe { p3g_download(g.0, ptr as *const u32, out.len() as u64, &mut buf) };
@@ -1743,13 +1768,14 @@ fn dev_bary(req: &p3_fri::gpu_hook::BaryRequest<'_>) -> Option<Vec<u32>> {
         let zs: Vec<u32> = req.z.iter().chain(&z2).copied().collect();
         let mut out = vec![0u32; 2 * w * 8];
         let g = SlotGuard::take();
-        let rc = unsafe {
+        // the weights, one extension value a row for each point, and the sums
+        let extra = 2 * s.h as usize * 32 + (s.h as usize / 1024 + 1) * REBUILD_COLS.load(Ordering::Relaxed) * 32;
+        let ok = with_cols(pass_cols(&s, extra), |c| unsafe {
             p3g_b2_bary(
-                g.0, &s, rebuild_cols(), req.g, req.omega, zs.as_ptr(), 2, fr.as_ptr(), word(F::from_u32(3)),
-                out.as_mut_ptr(),
+                g.0, &s, c, req.g, req.omega, zs.as_ptr(), 2, fr.as_ptr(), word(F::from_u32(3)), out.as_mut_ptr(),
             )
-        };
-        if rc != 0 {
+        } == 0);
+        if !ok {
             return None;
         }
         let second = out.split_off(w * 8);
@@ -1830,7 +1856,10 @@ fn dev_reduce(req: &p3_fri::gpu_hook::ReduceRequest<'_>) -> Option<Vec<u32>> {
         let mut part = vec![0u32; req.height * 8];
         for (s, terms) in &rebuilt {
             let mut acc: *mut u32 = std::ptr::null_mut();
-            if unsafe { p3g_b2_acc(g.0, s, rebuild_cols(), req.alpha_pows.as_ptr(), &mut acc) } != 0 || acc.is_null() {
+            let ok = with_cols(pass_cols(s, req.height * 32), |c| unsafe {
+                p3g_b2_acc(g.0, s, c, req.alpha_pows.as_ptr(), &mut acc)
+            } == 0);
+            if !ok || acc.is_null() {
                 return None;
             }
             let terms: Vec<Term> =

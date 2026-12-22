@@ -2641,21 +2641,20 @@ struct GatherRowsK {
     }
 };
 
-// acc[j] += sum over the slice's columns c of ap[c] * m[j][c], ap: cw extension values (QD words each).
+// acc[j] += sum over the slice's columns c of ap[c] * m[j][c], ap: cw extension values (QD words each). One
+// thread a word of acc: the QD threads of a row read the same words, so a warp reads QD times fewer rows.
 struct AccRowsK {
     const u32* m;
     u64 cw;
     const u32* ap;
     u32* acc;
-    DEV void operator()(u64 j) const {
-        u32 a[QD];
-        for (int k = 0; k < QD; k++) a[k] = acc[j * QD + k];
+    DEV void operator()(u64 i) const {
+        u64 j = i / QD;
+        unsigned k = (unsigned)(i % QD);
+        u32 a = acc[i];
         const u32* row = m + j * cw;
-        for (u64 c = 0; c < cw; c++) {
-            u32 f = row[c];
-            for (int k = 0; k < QD; k++) a[k] = madd(a[k], mmul(ap[c * QD + k], f));
-        }
-        for (int k = 0; k < QD; k++) acc[j * QD + k] = a[k];
+        for (u64 c = 0; c < cw; c++) a = madd(a, mmul(ap[c * QD + k], row[c]));
+        acc[i] = a;
     }
 };
 
@@ -2743,30 +2742,54 @@ int p3g_b2_rows(u32 si, const B2Src* s, unsigned slice_cols, const u64* rows, u6
 }
 
 // For the first h rows of the LDE (the table on the coset, bit-reversed), p3g_bary of every column at each of the
-// n_z points zs (QD words each): n_z * B2_WIDTH extension values into out (host), point by point.
+// n_z points zs (QD words each): n_z * B2_WIDTH extension values into out (host), point by point. The weights
+// x_j / (z - x_j) are made once for each point, not again for each slice.
 int p3g_b2_bary(u32 si, const B2Src* s, unsigned slice_cols, u32 g, u32 omega, const u32* zs, u64 n_z,
                 const u32* frob, u32 w, u32* out) {
     Slot* c = slot(si);
     c->err = 0;
     double t0 = now_s();
     unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
-    u32* part = (u32*)malloc((size_t)sw * QD * 4);
-    int err = 0;
-    for (unsigned c0 = 0; c0 < W && !err; c0 += sw) {
+    u64 n = s->h;
+    unsigned log_n = b2_log2(n);
+    u64 chunks = (n + BARY_CHUNK - 1) / BARY_CHUNK;
+    Ext E;
+    E.w = w;
+    E.one = s->one;
+    for (int i = 0; i < QD; i++) E.frob[i] = frob[i];
+    u32* weights = (u32*)dalloc(c, (n_z ? n_z : 1) * n * QD * 4);
+    for (u64 p = 0; p < n_z && !c->err; p++) {
+        BaryWeightsK wk;
+        wk.E = E;
+        for (int i = 0; i < QD; i++) wk.z[i] = zs[p * QD + i];
+        wk.g = g;
+        wk.omega = omega;
+        wk.log_n = log_n;
+        wk.weights = weights + p * n * QD;
+        launch(c, wk, n);
+    }
+    u32* partial = (u32*)dalloc(c, chunks * sw * QD * 4);
+    u32* dout = (u32*)dalloc(c, (n_z ? n_z : 1) * W * QD * 4);
+    for (unsigned c0 = 0; c0 < W && !c->err; c0 += sw) {
         unsigned cw = W - c0 < sw ? W - c0 : sw;
         u32* m = b2_slice_lde(c, s, 0, c0, cw);
-        if (!m) { err = 1; break; }
-        for (u64 p = 0; p < n_z && !err; p++) {
-            // p3g_bary waits for its result, so m is still ours after it
-            err = p3g_bary(si, m, cw, s->h, g, omega, zs + p * QD, frob, w, s->one, part);
-            if (!err) memcpy(out + (p * W + c0) * QD, part, (size_t)cw * QD * 4);
+        if (!m) break;
+        for (u64 p = 0; p < n_z && !c->err; p++) {
+            BaryPartialK pk = {m, cw, n, weights + p * n * QD, partial};
+            launch(c, pk, chunks * cw);
+            BarySumK sk = {partial, cw, chunks, dout + (p * W + c0) * QD};
+            launch(c, sk, cw);
         }
         dfree(c, m);
-        dsync(c);
     }
-    free(part);
-    if (!err && !c->err) b2_note("opening sums", s, sw, t0);
-    return err || c->err;
+    if (!c->err) d2h(c, out, dout, n_z * W * QD * 4);
+    dsync(c);
+    dfree(c, weights);
+    dfree(c, partial);
+    dfree(c, dout);
+    dsync(c);
+    if (!c->err) b2_note("opening sums", s, sw, t0);
+    return c->err;
 }
 
 // For every row j of the LDE, sum over all B2_WIDTH columns i of alpha_pows[i] * row_j[i] (alpha_pows: host,
@@ -2788,7 +2811,7 @@ int p3g_b2_acc(u32 si, const B2Src* s, unsigned slice_cols, const u32* alpha_pow
         u32* m = b2_slice_lde(c, s, s->added_bits, c0, cw);
         if (!m) break;
         AccRowsK k = {m, cw, dap + (u64)c0 * QD, a};
-        launch(c, k, big);
+        launch(c, k, big * QD);
         dfree(c, m);
     }
     dsync(c);
