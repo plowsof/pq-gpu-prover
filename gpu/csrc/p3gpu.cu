@@ -516,6 +516,8 @@ struct PartRef {
     const u32* ptr;  // device memory, row-major
     u64 width;
 };
+// A part of this width is the digests of its matrix's rows, made already (TD words a row), the only part of its layer.
+#define PART_GIVEN (~0ull)
 
 // BLAKE2s of one row of a layer's matrices: 4 * (sum of widths) bytes, a whole number of words.
 DEV void hash_row(const PartRef* parts, u32 n_parts, u64 r, u32* digest) {
@@ -731,7 +733,9 @@ struct NodeK {
             return;
         }
         u32 row[TD];
-        if (i < inj_height) {
+        if (i < inj_height && n_parts == 1 && parts[0].width == PART_GIVEN) {
+            for (int j = 0; j < TD; j++) row[j] = parts[0].ptr[i * TD + j];
+        } else if (i < inj_height) {
             hash_row(parts, n_parts, i, row);
         } else {
             for (int j = 0; j < TD; j++) row[j] = 0;
@@ -1459,6 +1463,7 @@ struct QuotientK {
     unsigned brev;  // non-zero: sources are bit-reversed LDEs, row r at row bitrev(r, log_rows)
     unsigned log_rows;
     u64 wrap;  // rows held in main and prep: the next row of row r is row (r + next) % wrap
+    int add_out;  // non-zero: add into out instead of writing it
     DEV u64 src(u64 r) const { return brev ? bitrev(r, log_rows) : r; }
     DEV void operator()(u64 r) const {
         u32 b[Q_BASE_REGS];
@@ -1511,7 +1516,11 @@ struct QuotientK {
             }
         }
         u32 inv = sel[3][r];
-        for (int k = 0; k < QD; k++) out[r * QD + k] = mmul(acc[k], inv);
+        if (add_out) {
+            for (int k = 0; k < QD; k++) out[r * QD + k] = madd(out[r * QD + k], mmul(acc[k], inv));
+        } else {
+            for (int k = 0; k < QD; k++) out[r * QD + k] = mmul(acc[k], inv);
+        }
     }
 };
 
@@ -2571,9 +2580,11 @@ static unsigned short* b2_dmap(Slot* c) {
 }
 
 // Columns c0 .. c0 + cw of the table's LDE with blowup 2^added (added is 0 or s->added_bits): (h << added) rows by
-// cw, rows in bit-reversed order as p3g_lde makes them, on the device. The caller frees it. Null on failure.
-static u32* b2_slice_lde(Slot* c, const B2Src* s, unsigned added, unsigned c0, unsigned cw) {
-    unsigned short* dmap = b2_dmap(c);
+// cw, rows in bit-reversed order as p3g_lde makes them, on the device. The caller frees it. Null on failure. With
+// map set, the columns are those of map (laid out as g_cmap, on the device on a GPU) instead of the table's.
+static u32* b2_slice_lde(Slot* c, const B2Src* s, unsigned added, unsigned c0, unsigned cw,
+                         const unsigned short* map = 0) {
+    const unsigned short* dmap = map ? map : b2_dmap(c);
     if (c->err) return 0;
     unsigned log_h = b2_log2(s->h);
     u64 rows = s->n_ops * B2_ROWS;
@@ -2848,6 +2859,118 @@ int p3g_b2_download(u32 si, const B2Src* s, unsigned slice_cols, u32* out) {
     dsync(c);
     free(tmp);
     if (!c->err) b2_note("download", s, sw, t0);
+    return c->err;
+}
+
+// The quotient of a rebuilt table's AIR, a group of its constraints at a time (docs/rebuild-on-card.md). Group g
+// reads the table's columns gcols[gcol_off[g] .. gcol_off[g + 1]], which its program (instructions
+// code_off[g] .. code_off[g + 1] of code, 4 words each) reads as columns 0, 1, ...: those columns are rebuilt and
+// extended, the program runs over every row of the quotient domain and adds its share into the quotient, and the
+// columns are dropped. The constants, the selectors (host) and prep and perm (device, bit-reversed LDEs as in
+// p3g_quotient_dev, or null) are shared by every group. rows extension values into out (host).
+int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, const u64* gcol_off, const u32* code,
+                    const u64* code_off, const u32* bconst, u64 n_bconst, const u32* econst, u64 n_econst, u64 rows,
+                    u64 next, const u32* prep, u64 pw, const u32* perm, u64 permw, const u32* const* sel, u32 w,
+                    u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    b2_dmap(c);  // makes g_cmap
+    if (c->err || rows > (s->h << s->added_bits)) return 1;
+    u64 n_ins = code_off[n_groups];
+    struct Up { const void* h; u64 bytes; void* d; } up[7] = {
+        {code, n_ins * 16}, {bconst, n_bconst * 4}, {econst, n_econst * QD * 4},
+        {sel[0], rows * 4}, {sel[1], rows * 4}, {sel[2], rows * 4}, {sel[3], rows * 4},
+    };
+    for (int i = 0; i < 7; i++) {
+        up[i].d = dalloc(c, up[i].bytes);
+        if (up[i].bytes) h2d(c, up[i].d, up[i].h, up[i].bytes);
+    }
+    u32* dout = (u32*)dalloc(c, rows * QD * 4);
+    if (dout) dzero(c, dout, rows * QD * 4);
+    unsigned short* hmap = (unsigned short*)calloc(B2_ROWS * B2_WIDTH, sizeof(unsigned short));
+#ifdef __CUDACC__
+    unsigned short* map = (unsigned short*)dalloc(c, B2_ROWS * B2_WIDTH * sizeof(unsigned short));
+#else
+    unsigned short* map = hmap;
+#endif
+    unsigned log_rows = b2_log2(rows);
+    double t_lde = 0;
+    u64 cols = 0;
+    for (u32 g = 0; g < n_groups && !c->err && hmap; g++) {
+        u64 k0 = gcol_off[g], gw = gcol_off[g + 1] - k0;
+        u32* m = 0;
+        if (gw) {
+            for (unsigned p = 0; p < B2_ROWS; p++)
+                for (u64 k = 0; k < gw; k++) hmap[p * B2_WIDTH + k] = g_cmap[p][gcols[k0 + k]];
+#ifdef __CUDACC__
+            dsync(c);  // the last group's map is no longer read
+            h2d_direct(c, map, hmap, B2_ROWS * B2_WIDTH * sizeof(unsigned short));
+#endif
+            double t1 = now_s();
+            m = b2_slice_lde(c, s, s->added_bits, 0, (unsigned)gw, map);
+            dsync(c);
+            t_lde += now_s() - t1;
+            if (!m) break;
+            cols += gw;
+        }
+        QuotientK k = {(const u32*)up[0].d + code_off[g] * 4, code_off[g + 1] - code_off[g], (const u32*)up[1].d,
+                       (const u32*)up[2].d, rows, next, m, gw, prep, pw, perm, permw, rows,
+                       {(const u32*)up[3].d, (const u32*)up[4].d, (const u32*)up[5].d, (const u32*)up[6].d}, w, dout,
+                       1, log_rows, rows, 1};
+        if (!c->err) launch(c, k, rows);
+        dsync(c);
+        dfree(c, m);
+    }
+    if (!hmap) c->err = 1;
+    if (!c->err) d2h(c, out, dout, rows * QD * 4);
+    dsync(c);
+    for (int i = 0; i < 7; i++) dfree(c, up[i].d);
+    dfree(c, dout);
+#ifdef __CUDACC__
+    dfree(c, map);
+#endif
+    dsync(c);
+    free(hmap);
+    if (!c->err) {
+        double t = now_s() - t0;
+        {
+            std::lock_guard<std::mutex> gl(g_b2_mu);
+            g_b2_seconds += t;
+            g_b2_passes++;
+        }
+        if (getenv("P3GPU_PROFILE") || getenv("P3GPU_STATS"))
+            fprintf(stderr, "rebuilt BLAKE2s table 2^%u x %u, quotient by %u groups (%llu columns rebuilt): %.3f s, of "
+                    "which rebuilding %.3f s\n", b2_log2(s->h), B2_WIDTH, n_groups, (unsigned long long)cols, t, t_lde);
+    }
+    return c->err;
+}
+
+// weights[p][j] = x_j / (z_p - x_j) for the first n points x_j = g omega^bitrev(j) of a coset, n_z points z (QD words
+// each): n_z * n extension values into out (host), for p3g_host_dot.
+int p3g_bary_weights(u32 si, u64 n, u32 g, u32 omega, const u32* zs, u64 n_z, const u32* frob, u32 w, u32 one,
+                     u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    Ext E;
+    E.w = w;
+    E.one = one;
+    for (int i = 0; i < QD; i++) E.frob[i] = frob[i];
+    u32* d = (u32*)dalloc(c, n * QD * 4);
+    for (u64 p = 0; p < n_z && !c->err; p++) {
+        BaryWeightsK wk;
+        wk.E = E;
+        for (int i = 0; i < QD; i++) wk.z[i] = zs[p * QD + i];
+        wk.g = g;
+        wk.omega = omega;
+        wk.log_n = b2_log2(n);
+        wk.weights = d;
+        launch(c, wk, n);
+        d2h(c, out + p * n * QD, d, n * QD * 4);
+        dsync(c);
+    }
+    dfree(c, d);
+    dsync(c);
     return c->err;
 }
 

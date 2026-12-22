@@ -475,8 +475,9 @@ where
                 )
             })();
             let q_values = match device {
-                Some(q) => q,
-                None => {
+                Some(q) if !crate::gpu_hook::check_device() => q,
+                device => {
+                let cpu = {
             // Evaluate the committed main trace on the quotient domain via LDE.
             let trace_on_quotient_domain =
                 pcs.get_evaluations_on_domain(&main_data, i, quotient_domain);
@@ -525,6 +526,12 @@ where
                 preprocessed_on_quotient_domain.as_ref(),
                 alpha,
             )
+                };
+                if let Some(q) = device {
+                    assert!(q == cpu, "the quotient from traces on the device differs from the CPU's");
+                    crate::gpu_hook::count_checked();
+                }
+                cpu
                 }
             };
 

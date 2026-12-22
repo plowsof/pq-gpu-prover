@@ -164,6 +164,18 @@ pub fn check() -> bool {
     CHECK.load(Ordering::SeqCst)
 }
 
+static CHECK_DEVICE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// With `on`, every quotient computed from traces kept on a device is computed by the CPU too, from the same traces
+/// copied back, and a difference panics: for tests.
+pub fn set_check_device(on: bool) {
+    CHECK_DEVICE.store(on, Ordering::SeqCst);
+}
+
+pub fn check_device() -> bool {
+    CHECK_DEVICE.load(Ordering::SeqCst)
+}
+
 /// How many hook results were compared with the CPU's and found equal.
 pub fn checked() -> usize {
     CHECKED.load(Ordering::SeqCst)

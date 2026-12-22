@@ -102,7 +102,20 @@ extern "C" {
         slot: u32, h: u64, g: u32, omega: u32, points: *const u32, n_points: u64, alpha_pows: *const u32,
         n_alpha: u64, terms: *const Term, n_terms: u64, frob: *const u32, w: u32, one: u32, out: *mut *const u32,
     ) -> i32;
+    fn p3g_b2_quotient(
+        slot: u32, s: *const B2Src, n_groups: u32, gcols: *const u32, gcol_off: *const u64, code: *const u32,
+        code_off: *const u64, bconst: *const u32, n_bconst: u64, econst: *const u32, n_econst: u64, rows: u64,
+        next: u64, prep: *const u32, pw: u64, perm: *const u32, permw: u64, sel: *const *const u32, w: u32,
+        out: *mut u32,
+    ) -> i32;
+    fn p3g_bary_weights(
+        slot: u32, n: u64, g: u32, omega: u32, zs: *const u32, n_z: u64, frob: *const u32, w: u32, one: u32,
+        out: *mut u32,
+    ) -> i32;
 }
+
+/// A tree part whose "matrix" is the digests of its rows, made already (csrc/p3gpu.cu, PART_GIVEN).
+const PART_GIVEN: u64 = !0;
 
 /// A BLAKE2s table rebuilt from its compression inputs whenever it is read (csrc/p3gpu.cu, B2Src): din holds the
 /// inputs on the device, 28 words a compression.
@@ -1221,16 +1234,63 @@ struct DevMat {
     width: usize,
     /// A BLAKE2s table kept as its inputs only, rebuilt when read (ptr is then 0).
     rebuilt: Option<B2Src>,
+    /// An LDE kept in host memory, for a matrix the device had no room for (ptr is then 0).
+    host: Option<std::sync::Arc<Vec<u32>>>,
 }
 
 impl DevMat {
     /// Bytes it holds on the device.
     fn bytes(&self) -> usize {
-        match &self.rebuilt {
-            Some(s) => s.n_ops as usize * 28 * 4,
-            None => self.height * self.width * 4,
+        match (&self.rebuilt, &self.host) {
+            (Some(s), _) => s.n_ops as usize * 28 * 4,
+            (None, Some(_)) => 0,
+            (None, None) => self.height * self.width * 4,
         }
     }
+}
+
+static HOST_BACKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_MATS: AtomicUsize = AtomicUsize::new(0);
+
+/// In resident mode, a matrix the device has no room for keeps its LDE in host memory behind the same hooks, so
+/// the rest of its commit and of the proof still runs on the device; without this the whole commit goes to the CPU.
+/// The matrix must be the only one of its height in the commit (alone in its layer of the tree).
+pub fn set_host_backed(on: bool) {
+    HOST_BACKED.store(on, Ordering::SeqCst);
+}
+
+/// The most bytes of LDEs kept on the device at once (P3GPU_RESIDENT_GB sets it in gigabytes).
+pub fn set_resident_bytes(bytes: usize) {
+    RESIDENT_MAX.store(bytes, Ordering::SeqCst);
+}
+
+/// Matrices kept in host memory so far (set_host_backed).
+pub fn host_backed_mats() -> usize {
+    HOST_MATS.load(Ordering::Relaxed)
+}
+
+/// Resident mode for proofs whose tables do not all fit on the device: matrices with no room are kept in host
+/// memory (set_host_backed) and BLAKE2s tables of at least 2^20 rows are rebuilt from their inputs whenever
+/// read (enable_rebuild). P3GPU_RESIDENT_GB sets how much stays on the device (default 8 here), leaving the rest
+/// for the passes over rebuilt tables; P3GPU_REBUILD_MIN_ROWS the smallest table rebuilt (to test small proofs).
+pub fn enable_rebuild_mode() {
+    if std::env::var_os("P3GPU_RESIDENT_GB").is_none() {
+        RESIDENT_MAX.store(8 << 30, Ordering::SeqCst);
+    }
+    enable_resident();
+    set_host_backed(true);
+    let min = std::env::var("P3GPU_REBUILD_MIN_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 20);
+    enable_rebuild(min);
+}
+
+/// With `on`, every quotient computed from matrices kept on the device is computed by the CPU too, from the same
+/// matrices copied back, and a difference panics (slow: for tests).
+pub fn check_device_quotients(on: bool) {
+    p3_batch_stark::gpu_hook::set_check_device(on);
+}
+
+fn mat_host(handle: u64, mat: usize) -> Option<std::sync::Arc<Vec<u32>>> {
+    with_reg(|r| r.get(&handle).and_then(|t| t.mats.get(mat)).and_then(|m| m.host.clone()))
 }
 
 /// A tree kept on the device: its LDEs, and its digest layers (address, digests).
@@ -1477,18 +1537,50 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
                 .flatten()
         })
         .collect();
-    let bytes: usize = req
-        .jobs
-        .iter()
-        .zip(&rebuild)
-        .map(|(j, rb)| match rb {
+    // Device memory for each matrix, in order, while there is room; with set_host_backed, a matrix alone in its
+    // layer that does not fit keeps its LDE in host memory, made in column slices (with its row digests) before a
+    // slot is taken here, as lde_sliced takes two.
+    let host_ok = HOST_BACKED.load(Ordering::Relaxed);
+    let mut bytes = 0usize;
+    let mut host: Vec<Option<(Vec<u32>, *mut u32)>> = req.jobs.iter().map(|_| None).collect();
+    let decline = |bytes: usize, host: &[Option<(Vec<u32>, *mut u32)>]| {
+        RESIDENT.fetch_sub(bytes, Ordering::SeqCst);
+        for (_, d) in host.iter().flatten() {
+            unsafe { p3g_free(0, *d) };
+        }
+        DEV_DECLINED.fetch_add(1, Ordering::Relaxed);
+        None
+    };
+    for (i, (j, rb)) in req.jobs.iter().zip(&rebuild).enumerate() {
+        let b = match rb {
             Some((inputs, _)) => inputs.len() * 4,
             None => (j.height << j.added_bits) * j.width * 4,
-        })
-        .sum();
-    if !reserve(bytes) {
-        DEV_DECLINED.fetch_add(1, Ordering::Relaxed);
-        return None;
+        };
+        // (a rebuilt table's inputs, a few MB, always stay)
+        if rb.is_some() {
+            RESIDENT.fetch_add(b, Ordering::SeqCst);
+        }
+        if rb.is_some() || reserve(b) {
+            bytes += b;
+            continue;
+        }
+        let alone = req.layers.iter().any(|l| l.matrices == [i]);
+        if !host_ok || rb.is_some() || !alone || j.width == 0 {
+            return decline(bytes, &host);
+        }
+        let lreq = LdeRequest {
+            field: j.field,
+            values: j.values,
+            width: j.width,
+            added_bits: j.added_bits,
+            shift: j.shift,
+            g_small: j.g_small,
+            g_big: j.g_big,
+        };
+        let big = j.height << j.added_bits;
+        let Some(lde) = lde_sliced(&lreq, j.height, None) else { return decline(bytes, &host) };
+        let Some(digests) = leaves_take(&lde, big) else { return decline(bytes, &host) };
+        host[i] = Some((lde, digests));
     }
     let t0 = std::time::Instant::now();
     let g = SlotGuard::take();
@@ -1496,6 +1588,8 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
     let t0 = std::time::Instant::now();
     let mut devs: Vec<*mut u32> = Vec::with_capacity(req.jobs.len());
     let mut srcs: Vec<Option<B2Src>> = Vec::with_capacity(req.jobs.len());
+    // row digests of host matrices not yet handed to the tree
+    let owned = std::cell::RefCell::new(host.iter().flatten().map(|(_, d)| *d).collect::<Vec<*mut u32>>());
     let fail = |devs: &[*mut u32], srcs: &[Option<B2Src>]| {
         for &d in devs {
             unsafe { p3g_free(g.0, d) };
@@ -1503,11 +1597,19 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
         for s in srcs.iter().flatten() {
             unsafe { p3g_free(g.0, s.din as *mut u32) };
         }
+        for &d in owned.borrow().iter() {
+            unsafe { p3g_free(g.0, d) };
+        }
         RESIDENT.fetch_sub(bytes, Ordering::SeqCst);
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
         None
     };
-    for (j, rb) in req.jobs.iter().zip(&rebuild) {
+    for ((j, rb), hm) in req.jobs.iter().zip(&rebuild).zip(&host) {
+        if hm.is_some() {
+            devs.push(std::ptr::null_mut());
+            srcs.push(None);
+            continue;
+        }
         if let Some((inputs, n_ops)) = rb {
             let din = unsafe { p3g_upload(g.0, inputs.as_ptr(), inputs.len() as u64) };
             if din.is_null() {
@@ -1551,13 +1653,25 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
     let t1 = std::time::Instant::now();
     let mut parts = Vec::new();
     let (mut first, mut count, mut computed, mut padded, mut inj) = (vec![], vec![], vec![], vec![], vec![]);
-    for l in &req.layers {
+    // A matrix kept in host memory joins the tree as its row digests: given as the leaf layer, or as given rows.
+    let mut injected_digests: Vec<*mut u32> = Vec::new();
+    for (li, l) in req.layers.iter().enumerate() {
         first.push(parts.len() as u32);
         computed.push(l.computed as u64);
         padded.push(l.padded as u64);
         inj.push(l.matrices.first().map_or(0, |&m| (req.jobs[m].height << req.jobs[m].added_bits) as u64));
         for &m in &l.matrices {
-            parts.push(PartRef { ptr: devs[m], width: req.jobs[m].width as u64 });
+            match &host[m] {
+                Some((_, d)) if li == 0 => {
+                    unsafe { p3g_give_leaves(g.0, *d) };
+                    parts.push(PartRef { ptr: std::ptr::null(), width: req.jobs[m].width as u64 });
+                }
+                Some((_, d)) => {
+                    injected_digests.push(*d);
+                    parts.push(PartRef { ptr: *d, width: PART_GIVEN });
+                }
+                None => parts.push(PartRef { ptr: devs[m], width: req.jobs[m].width as u64 }),
+            }
         }
         count.push(parts.len() as u32 - *first.last().unwrap());
     }
@@ -1569,6 +1683,12 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
             req.layers.len() as u32, &mut buf, 1, TOP_DIGESTS as u64, dev_layers.as_mut_ptr(),
         )
     };
+    // Digests given as the leaf layer now belong to the tree (kept with it, or freed by p3g_tree on failure); given
+    // rows are done with.
+    for &d in &injected_digests {
+        unsafe { p3g_free(g.0, d) };
+    }
+    owned.borrow_mut().clear();
     if rc != 0 || buf.is_null() {
         return fail(&devs, &srcs);
     }
@@ -1593,7 +1713,17 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
         .iter()
         .zip(&devs)
         .zip(&srcs)
-        .map(|((j, &d), s)| DevMat { ptr: d as usize, height: j.height << j.added_bits, width: j.width, rebuilt: *s })
+        .zip(host)
+        .map(|(((j, &d), s), hm)| DevMat {
+            ptr: d as usize,
+            height: j.height << j.added_bits,
+            width: j.width,
+            rebuilt: *s,
+            host: hm.map(|(lde, _)| {
+                HOST_MATS.fetch_add(1, Ordering::Relaxed);
+                std::sync::Arc::new(lde)
+            }),
+        })
         .collect();
     let tree_layers = dev_layers.iter().zip(&padded).map(|(&p, &n)| (p as usize, n as usize)).collect();
     with_reg(|r| r.insert(handle, DevTree { mats, layers: tree_layers }));
@@ -1611,15 +1741,28 @@ fn dev_rows(handle: u64, req: &[(usize, usize)], out: &mut [u32]) -> bool {
         lens: Vec<u64>,
         offs: Vec<usize>,
         rebuilt: Vec<(B2Src, Vec<u64>, Vec<usize>)>,
+        host: Vec<(std::sync::Arc<Vec<u32>>, usize, usize, usize)>,
         total: usize,
     }
     let Some(p) = with_reg(|r| {
         let mats = &r.get(&handle)?.mats;
-        let mut p = Plan { addrs: Vec::new(), lens: Vec::new(), offs: Vec::new(), rebuilt: Vec::new(), total: 0 };
+        let mut p = Plan {
+            addrs: Vec::new(),
+            lens: Vec::new(),
+            offs: Vec::new(),
+            rebuilt: Vec::new(),
+            host: Vec::new(),
+            total: 0,
+        };
         for &(m, row) in req {
             let dm = mats.get(m)?;
             if row >= dm.height {
                 return None;
+            }
+            if let Some(hm) = &dm.host {
+                p.host.push((hm.clone(), row, dm.width, p.total));
+                p.total += dm.width;
+                continue;
             }
             match dm.rebuilt {
                 Some(s) => match p.rebuilt.iter_mut().find(|e| e.0.din == s.din) {
@@ -1643,6 +1786,12 @@ fn dev_rows(handle: u64, req: &[(usize, usize)], out: &mut [u32]) -> bool {
     };
     if p.total != out.len() {
         return false;
+    }
+    for (hm, row, w, off) in &p.host {
+        out[*off..off + w].copy_from_slice(&hm[row * w..(row + 1) * w]);
+    }
+    if p.addrs.is_empty() && p.rebuilt.is_empty() {
+        return true;
     }
     let g = SlotGuard::take();
     if !p.addrs.is_empty() {
@@ -1708,6 +1857,10 @@ fn dev_download(handle: u64, mat: usize, out: &mut [u32]) -> bool {
         return false;
     }
     DEV_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
+    if let Some(hm) = mat_host(handle, mat) {
+        out.copy_from_slice(&hm);
+        return true;
+    }
     let g = SlotGuard::take();
     if let Some(s) = mat_src(handle, mat) {
         return with_cols(pass_cols(&s, 0), |c| unsafe { p3g_b2_download(g.0, &s, c, out.as_mut_ptr()) } == 0);
@@ -1724,11 +1877,17 @@ fn dev_download(handle: u64, mat: usize, out: &mut [u32]) -> bool {
 fn dev_free(handle: u64) {
     if let Some(t) = with_reg(|r| r.remove(&handle)) {
         let bytes: usize = t.mats.iter().map(|m| m.bytes()).sum();
+        let mut hosted = Vec::new();
         for m in t.mats {
-            match m.rebuilt {
-                Some(s) => unsafe { p3g_free(0, s.din as *mut u32) },
-                None => unsafe { p3g_free(0, m.ptr as *mut u32) },
+            match (m.rebuilt, m.host) {
+                (Some(s), _) => unsafe { p3g_free(0, s.din as *mut u32) },
+                (None, Some(hm)) => hosted.push(hm),
+                (None, None) => unsafe { p3g_free(0, m.ptr as *mut u32) },
             }
+        }
+        // (gigabytes of host memory take the system a while to free: off the prover's path)
+        if !hosted.is_empty() {
+            release_later(Box::new(hosted));
         }
         BARY_NEXT.lock().unwrap().retain(|e| e.0 != handle);
         for (p, _) in t.layers {
@@ -1782,6 +1941,38 @@ fn dev_bary(req: &p3_fri::gpu_hook::BaryRequest<'_>) -> Option<Vec<u32>> {
         BARY_NEXT.lock().unwrap().push((req.handle, req.mat, z2, second));
         return Some(out);
     }
+    if let Some(hm) = mat_host(req.handle, req.mat) {
+        // The first rows of an LDE in host memory, streamed through the card (p3g_host_dot) with the weights for
+        // this point and the next row's, which the prover asks for next.
+        {
+            let mut next = BARY_NEXT.lock().unwrap();
+            if let Some(i) = next.iter().position(|e| e.0 == req.handle && e.1 == req.mat && e.2 == req.z) {
+                return Some(next.swap_remove(i).3);
+            }
+        }
+        let n = req.rows;
+        let om = from_word(req.omega);
+        let z2: Vec<u32> = req.z.iter().map(|&x| word(from_word(x) * om)).collect();
+        let zs: Vec<u32> = req.z.iter().chain(&z2).copied().collect();
+        let mut wts = vec![0u32; 2 * n * 8];
+        let rc = {
+            let g = SlotGuard::take();
+            unsafe {
+                p3g_bary_weights(
+                    g.0, n as u64, req.g, req.omega, zs.as_ptr(), 2, fr.as_ptr(), word(F::from_u32(3)), word(F::ONE),
+                    wts.as_mut_ptr(),
+                )
+            }
+        };
+        if rc != 0 {
+            return None;
+        }
+        let (w0, w1) = wts.split_at(n * 8);
+        let mut out = open_dot(&hm[..n * w], w, &[w0, w1])?;
+        let second = out.split_off(w * 8);
+        BARY_NEXT.lock().unwrap().push((req.handle, req.mat, z2, second));
+        return Some(out);
+    }
     let g = SlotGuard::take();
     let mut out = vec![0u32; w * 8];
     let rc = unsafe {
@@ -1800,8 +1991,10 @@ fn dev_reduce(req: &p3_fri::gpu_hook::ReduceRequest<'_>) -> Option<Vec<u32>> {
     // Terms over matrices on the device go to one reduction. A rebuilt table's terms share one pass that makes
     // sum_i alpha^i f_i(x_j) for every row j (acc, 8 words a row); acc then goes through the same reduction as a
     // matrix of width 8 with the extension's basis for alpha's powers, which gives exactly the table's terms.
+    // An LDE in host memory gets the same treatment, its acc streamed through the card (p3g_host_compress).
     let mut dev_terms = Vec::new();
     let mut rebuilt: Vec<(B2Src, Vec<Term>)> = Vec::new();
+    let mut hosted: Vec<(std::sync::Arc<Vec<u32>>, usize, Vec<Term>)> = Vec::new();
     for t in &req.terms {
         let (ptr, h, w) = mat_ptr(t.handle, t.mat)?;
         if w != t.width || h != req.height || t.width * 8 > req.alpha_pows.len() {
@@ -1814,6 +2007,13 @@ fn dev_reduce(req: &p3_fri::gpu_hook::ReduceRequest<'_>) -> Option<Vec<u32>> {
             coeff: t.coeff.try_into().ok()?,
             y: t.y.try_into().ok()?,
         };
+        if let Some(hm) = mat_host(t.handle, t.mat) {
+            match hosted.iter_mut().find(|e| std::sync::Arc::ptr_eq(&e.0, &hm)) {
+                Some(e) => e.2.push(term),
+                None => hosted.push((hm, w, vec![term])),
+            }
+            continue;
+        }
         match mat_src(t.handle, t.mat) {
             Some(s) => match rebuilt.iter_mut().find(|e| e.0.din == s.din) {
                 Some(e) => e.1.push(term),
@@ -1821,6 +2021,11 @@ fn dev_reduce(req: &p3_fri::gpu_hook::ReduceRequest<'_>) -> Option<Vec<u32>> {
             },
             None => dev_terms.push(term),
         }
+    }
+    // (made before a slot is taken here, as open_compress takes one)
+    let mut host_accs = Vec::with_capacity(hosted.len());
+    for (hm, w, _) in &hosted {
+        host_accs.push(open_compress(hm, *w, &req.alpha_pows[..w * 8])?);
     }
     let points: Vec<u32> = req.points.iter().flatten().copied().collect();
     let g = SlotGuard::take();
@@ -1851,15 +2056,29 @@ fn dev_reduce(req: &p3_fri::gpu_hook::ReduceRequest<'_>) -> Option<Vec<u32>> {
             return None;
         }
     }
-    if !rebuilt.is_empty() {
+    if !rebuilt.is_empty() || !hosted.is_empty() {
         let basis: Vec<u32> = (0..64).map(|i| if i % 9 == 0 { one } else { 0 }).collect();
         let mut part = vec![0u32; req.height * 8];
-        for (s, terms) in &rebuilt {
+        let sources = rebuilt
+            .iter()
+            .map(|(s, terms)| (Some(s), None, terms))
+            .chain(hosted.iter().zip(&host_accs).map(|((_, _, terms), a)| (None, Some(a), terms)));
+        for (s, host_acc, terms) in sources {
             let mut acc: *mut u32 = std::ptr::null_mut();
-            let ok = with_cols(pass_cols(s, req.height * 32), |c| unsafe {
-                p3g_b2_acc(g.0, s, c, req.alpha_pows.as_ptr(), &mut acc)
-            } == 0);
+            let ok = match (s, host_acc) {
+                (Some(s), _) => with_cols(pass_cols(s, req.height * 32), |c| unsafe {
+                    p3g_b2_acc(g.0, s, c, req.alpha_pows.as_ptr(), &mut acc)
+                } == 0),
+                (None, Some(a)) => {
+                    acc = unsafe { p3g_upload(g.0, a.as_ptr(), a.len() as u64) };
+                    a.len() == req.height * 8
+                }
+                (None, None) => false,
+            };
             if !ok || acc.is_null() {
+                if !acc.is_null() {
+                    unsafe { p3g_free(g.0, acc) };
+                }
                 return None;
             }
             let terms: Vec<Term> =
@@ -1881,24 +2100,47 @@ fn dev_reduce(req: &p3_fri::gpu_hook::ReduceRequest<'_>) -> Option<Vec<u32>> {
     Some(out)
 }
 
+/// A matrix a quotient reads, as the registry holds it.
+struct QSrc {
+    ptr: usize,
+    height: usize,
+    width: usize,
+    host: Option<std::sync::Arc<Vec<u32>>>,
+    rebuilt: Option<B2Src>,
+}
+
+fn qsrc(s: (u64, usize)) -> Option<QSrc> {
+    with_reg(|r| {
+        let m = r.get(&s.0)?.mats.get(s.1)?;
+        Some(QSrc { ptr: m.ptr, height: m.height, width: m.width, host: m.host.clone(), rebuilt: m.rebuilt })
+    })
+}
+
 fn quotient_from_device(req: &QuotientRequest<'_>, dev: &p3_batch_stark::gpu_hook::DeviceSources) -> Option<Vec<u32>> {
-    // (a rebuilt table has no pointer: its quotient goes the CPU's way for now)
-    let src = |s: (u64, usize)| -> Option<(usize, usize)> {
-        let (ptr, h, w) = mat_ptr(s.0, s.1)?;
-        (h >= req.rows && ptr != 0).then_some((ptr, w))
+    let main = qsrc(dev.main)?;
+    let prep = match dev.prep {
+        Some(p) => Some(qsrc(p)?),
+        None => None,
     };
-    let (main, mw) = src(dev.main)?;
-    if mw != req.main_width {
+    let perm = match dev.perm {
+        Some(p) => Some(qsrc(p)?),
+        None => None,
+    };
+    if main.width != req.main_width || prep.as_ref().is_some_and(|p| p.width != req.prep_width) {
         return None;
     }
-    let (prep, pw) = match dev.prep {
-        Some(p) => src(p)?,
-        None => (0, 0),
-    };
-    let (perm, permw) = match dev.perm {
-        Some(p) => src(p)?,
-        None => (0, 0),
-    };
+    let all = || [Some(&main), prep.as_ref(), perm.as_ref()].into_iter().flatten();
+    if all().any(|s| s.height < req.rows) || prep.iter().chain(&perm).any(|s| s.rebuilt.is_some()) {
+        return None;
+    }
+    if let Some(s) = main.rebuilt {
+        return quotient_rebuilt(req, &s, prep.as_ref(), perm.as_ref());
+    }
+    if all().any(|s| s.host.is_some()) {
+        return quotient_hosted(req, &main, prep.as_ref(), perm.as_ref());
+    }
+    let (prep, pw) = prep.map_or((0, 0), |s| (s.ptr, s.width));
+    let (perm, permw) = perm.map_or((0, 0), |s| (s.ptr, s.width));
     let d = 8;
     let t0 = std::time::Instant::now();
     let g = SlotGuard::take();
@@ -1910,8 +2152,8 @@ fn quotient_from_device(req: &QuotientRequest<'_>, dev: &p3_batch_stark::gpu_hoo
         p3g_quotient_dev(
             g.0, req.code.as_ptr(), (req.code.len() / 4) as u64, req.base_consts.as_ptr(),
             req.base_consts.len() as u64, req.ext_consts.as_ptr(), (req.ext_consts.len() / d) as u64,
-            req.rows as u64, req.next_step as u64, main as *const u32, mw as u64, prep as *const u32, pw as u64,
-            perm as *const u32, permw as u64, sel.as_ptr(), word(F::from_u32(3)), out.as_mut_ptr(),
+            req.rows as u64, req.next_step as u64, main.ptr as *const u32, main.width as u64, prep as *const u32,
+            pw as u64, perm as *const u32, permw as u64, sel.as_ptr(), word(F::from_u32(3)), out.as_mut_ptr(),
         )
     };
     drop(g);
@@ -1922,6 +2164,279 @@ fn quotient_from_device(req: &QuotientRequest<'_>, dev: &p3_batch_stark::gpu_hoo
     add(&T_Q, t0);
     Q_CALLS.fetch_add(1, Ordering::SeqCst);
     Some(out)
+}
+
+/// A quotient program's constraints in groups that each read at most s_max main columns, for a quotient computed a
+/// group at a time (docs/rebuild-on-card.md): every group's columns, one group after another, with offsets, and
+/// every group's own program, the instructions its constraints need with the main columns renumbered as the
+/// group's (offsets in instructions). Constraints that read no main column go with the first group.
+fn quotient_groups(code: &[u32], mw: usize, s_max: usize) -> Option<(Vec<u32>, Vec<u64>, Vec<u32>, Vec<u64>)> {
+    use p3_batch_stark::gpu_hook::op;
+    const NB: usize = 256;
+    const NE: usize = 48;
+    let n = code.len() / 4;
+    let words = mw.div_ceil(64).max(1);
+    let ins = |i: usize| (code[4 * i], code[4 * i + 1] as usize, code[4 * i + 2] as usize, code[4 * i + 3] as usize);
+    // which register file an instruction writes (0 none, 1 base, 2 extension) and which registers it reads
+    let shape = |o: u32, a: usize, b: usize| -> Option<(u8, [Option<(u8, usize)>; 2])> {
+        Some(match o {
+            op::B_MAIN | op::B_PREP | op::B_CONST | op::B_FIRST | op::B_LAST | op::B_TRANS => (1, [None, None]),
+            op::B_ADD | op::B_SUB | op::B_MUL => (1, [Some((1, a)), Some((1, b))]),
+            op::B_NEG => (1, [Some((1, a)), None]),
+            op::E_PERM | op::E_CONST => (2, [None, None]),
+            op::E_FROM_B => (2, [Some((1, a)), None]),
+            op::E_ADD | op::E_SUB | op::E_MUL => (2, [Some((2, a)), Some((2, b))]),
+            op::E_NEG => (2, [Some((2, a)), None]),
+            op::B_ACC => (0, [Some((1, a)), None]),
+            op::E_ACC => (0, [Some((2, a)), None]),
+            _ => return None,
+        })
+    };
+    let fits = |file: u8, r: usize| (file == 1 && r < NB) || (file == 2 && r < NE);
+    // Forward: the main columns behind every register, and each constraint's.
+    let zero = vec![0u64; words];
+    let (mut bset, mut eset) = (vec![zero.clone(); NB], vec![zero.clone(); NE]);
+    let mut accs: Vec<(usize, Vec<u64>)> = Vec::new();
+    for i in 0..n {
+        let (o, d, a, b) = ins(i);
+        let (wr, rd) = shape(o, a, b)?;
+        let mut set = zero.clone();
+        if o == op::B_MAIN {
+            if a >= mw {
+                return None;
+            }
+            set[a / 64] |= 1 << (a % 64);
+        }
+        for &(file, r) in rd.iter().flatten() {
+            if !fits(file, r) {
+                return None;
+            }
+            let src = if file == 1 { &bset[r] } else { &eset[r] };
+            set.iter_mut().zip(src).for_each(|(x, y)| *x |= *y);
+        }
+        match wr {
+            0 => accs.push((i, set)),
+            1 if d < NB => bset[d] = set,
+            2 if d < NE => eset[d] = set,
+            _ => return None,
+        }
+    }
+    // Best fit, widest constraints first: each into the group it widens least, if it stays within s_max.
+    let count = |s: &[u64]| s.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+    let sizes: Vec<usize> = accs.iter().map(|(_, s)| count(s)).collect();
+    let mut order: Vec<usize> = (0..accs.len()).collect();
+    order.sort_by_key(|&k| (std::cmp::Reverse(sizes[k]), accs[k].1.iter().position(|w| *w != 0).unwrap_or(0)));
+    let mut groups: Vec<(Vec<u64>, usize, Vec<usize>)> = Vec::new();
+    let mut colless = Vec::new();
+    for &k in &order {
+        let c = &accs[k].1;
+        if sizes[k] == 0 {
+            colless.push(k);
+            continue;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (gi, (gs, gn, _)) in groups.iter().enumerate() {
+            let added = c.iter().zip(gs).map(|(x, y)| (x & !y).count_ones() as usize).sum::<usize>();
+            if gn + added <= s_max.max(sizes[k]) && best.is_none_or(|(_, b)| added < b) {
+                best = Some((gi, added));
+                if added == 0 {
+                    break;
+                }
+            }
+        }
+        match best {
+            Some((gi, added)) => {
+                let g = &mut groups[gi];
+                g.0.iter_mut().zip(c).for_each(|(x, y)| *x |= *y);
+                g.1 += added;
+                g.2.push(k);
+            }
+            None => groups.push((c.clone(), sizes[k], vec![k])),
+        }
+    }
+    if groups.is_empty() {
+        groups.push((zero.clone(), 0, Vec::new()));
+    }
+    groups[0].2.extend(colless);
+    // Backward, for each group: the instructions its constraints need, in order.
+    let (mut gcols, mut gcol_off, mut gcode, mut code_off) = (Vec::new(), vec![0u64], Vec::new(), vec![0u64]);
+    let mut local = vec![u32::MAX; mw];
+    for (gs, _, members) in &groups {
+        let cols: Vec<u32> = (0..mw).filter(|&c| gs[c / 64] >> (c % 64) & 1 == 1).map(|c| c as u32).collect();
+        for (k, &c) in cols.iter().enumerate() {
+            local[c as usize] = k as u32;
+        }
+        let mut want = vec![false; n];
+        for &k in members {
+            want[accs[k].0] = true;
+        }
+        let (mut nb, mut ne) = ([false; NB], [false; NE]);
+        let mut keep = Vec::new();
+        for i in (0..n).rev() {
+            let (o, d, a, b) = ins(i);
+            let (wr, rd) = shape(o, a, b)?;
+            let need = match wr {
+                0 => want[i],
+                1 => std::mem::take(&mut nb[d]),
+                _ => std::mem::take(&mut ne[d]),
+            };
+            if need {
+                for &(file, r) in rd.iter().flatten() {
+                    if file == 1 { nb[r] = true } else { ne[r] = true }
+                }
+                keep.push(i);
+            }
+        }
+        for &i in keep.iter().rev() {
+            let mut w = [code[4 * i], code[4 * i + 1], code[4 * i + 2], code[4 * i + 3]];
+            if w[0] == op::B_MAIN {
+                w[2] = local[w[2] as usize];
+                if w[2] == u32::MAX {
+                    return None;
+                }
+            }
+            gcode.extend_from_slice(&w);
+        }
+        for &c in &cols {
+            local[c as usize] = u32::MAX;
+        }
+        gcols.extend_from_slice(&cols);
+        gcol_off.push(gcols.len() as u64);
+        code_off.push((gcode.len() / 4) as u64);
+    }
+    Some((gcols, gcol_off, gcode, code_off))
+}
+
+/// The quotient of an AIR whose main trace is a rebuilt BLAKE2s table: a group of constraints at a time, each
+/// rebuilding only the columns it reads (p3g_b2_quotient). Its prep and perm are on the device, or have their first
+/// rows uploaded for the call. Groups of P3GPU_QUOTIENT_GROUP columns (default 64), narrower if the card runs out.
+fn quotient_rebuilt(req: &QuotientRequest<'_>, s: &B2Src, prep: Option<&QSrc>, perm: Option<&QSrc>) -> Option<Vec<u32>> {
+    let d = 8;
+    let t0 = std::time::Instant::now();
+    let g = SlotGuard::take();
+    add(&T_WAIT, t0);
+    let t0 = std::time::Instant::now();
+    let mut uploaded: Vec<*mut u32> = Vec::new();
+    let mut on_device = |m: Option<&QSrc>| -> Option<(usize, usize)> {
+        let Some(m) = m else { return Some((0, 0)) };
+        match &m.host {
+            None => Some((m.ptr, m.width)),
+            Some(hm) => {
+                let p = unsafe { p3g_upload(g.0, hm.as_ptr(), (req.rows * m.width) as u64) };
+                (!p.is_null()).then(|| {
+                    uploaded.push(p);
+                    (p as usize, m.width)
+                })
+            }
+        }
+    };
+    let srcs = on_device(prep).zip(on_device(perm));
+    let free = |uploaded: &[*mut u32]| {
+        for &p in uploaded {
+            unsafe { p3g_free(g.0, p) };
+        }
+    };
+    let Some(((pp, pw), (qp, qw))) = srcs else {
+        free(&uploaded);
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let sel: [*const u32; 4] = req.selectors.map(|s| s.as_ptr());
+    let mut out = vec![0u32; req.rows * d];
+    let mut s_max = std::env::var("P3GPU_QUOTIENT_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+    let ok = loop {
+        let Some((gcols, gcol_off, code, code_off)) = quotient_groups(req.code, req.main_width, s_max) else {
+            break false;
+        };
+        let rc = unsafe {
+            p3g_b2_quotient(
+                g.0, s, (gcol_off.len() - 1) as u32, gcols.as_ptr(), gcol_off.as_ptr(), code.as_ptr(),
+                code_off.as_ptr(), req.base_consts.as_ptr(), req.base_consts.len() as u64, req.ext_consts.as_ptr(),
+                (req.ext_consts.len() / d) as u64, req.rows as u64, req.next_step as u64, pp as *const u32,
+                pw as u64, qp as *const u32, qw as u64, sel.as_ptr(), word(F::from_u32(3)), out.as_mut_ptr(),
+            )
+        };
+        if std::env::var_os("P3GPU_STATS").is_some() {
+            eprintln!(
+                "quotient by groups of at most {s_max} columns: {} groups, {} instructions (one program: {}){}",
+                gcol_off.len() - 1, code.len() / 4, req.code.len() / 4, if rc != 0 { ", failed" } else { "" }
+            );
+        }
+        if rc == 0 {
+            break true;
+        }
+        if s_max <= 16 {
+            break false;
+        }
+        s_max /= 2;
+    };
+    free(&uploaded);
+    drop(g);
+    if !ok {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    add(&T_Q, t0);
+    Q_CALLS.fetch_add(1, Ordering::SeqCst);
+    Some(out)
+}
+
+/// The quotient of an AIR with a matrix kept in host memory: rows streamed through the card (quotient_streamed),
+/// from host memory; a matrix on the device has its first rows copied back for the call.
+fn quotient_hosted(req: &QuotientRequest<'_>, main: &QSrc, prep: Option<&QSrc>, perm: Option<&QSrc>) -> Option<Vec<u32>> {
+    let host_of = |m: &QSrc| -> Option<std::sync::Arc<Vec<u32>>> {
+        if let Some(hm) = &m.host {
+            return Some(hm.clone());
+        }
+        let n = req.rows * m.width;
+        let mut v = Vec::<u32>::with_capacity(n);
+        // Every word is written by copy_out (or the vector is dropped).
+        unsafe { v.set_len(n) };
+        let g = SlotGuard::take();
+        let mut buf: *const u32 = std::ptr::null();
+        let rc = unsafe { p3g_download(g.0, m.ptr as *const u32, n as u64, &mut buf) };
+        if rc != 0 || buf.is_null() {
+            return None;
+        }
+        copy_out(buf, &mut v);
+        Some(std::sync::Arc::new(v))
+    };
+    struct Rows {
+        parts: [Option<(std::sync::Arc<Vec<u32>>, usize)>; 3],
+        rows: usize,
+    }
+    impl p3_batch_stark::gpu_hook::RowSource for Rows {
+        fn rows(&self, part: usize, r0: usize, n: usize, out: &mut [u32]) {
+            let Some((m, w)) = &self.parts[part] else { return };
+            let bits = self.rows.trailing_zeros();
+            for k in 0..n {
+                // row r of the quotient domain is row bitrev(r) of the LDE
+                let r = (r0 + k) % self.rows;
+                let src = if bits == 0 { 0 } else { r.reverse_bits() >> (usize::BITS - bits) };
+                out[k * w..(k + 1) * w].copy_from_slice(&m[src * w..(src + 1) * w]);
+            }
+        }
+    }
+    let part = |m: Option<&QSrc>| -> Option<Option<(std::sync::Arc<Vec<u32>>, usize)>> {
+        match m {
+            None => Some(None),
+            Some(m) => Some(Some((host_of(m)?, m.width))),
+        }
+    };
+    let src = Rows { parts: [part(Some(main))?, part(prep)?, part(perm)?], rows: req.rows };
+    let req2 = QuotientRequest {
+        prep_width: prep.map_or(0, |m| m.width),
+        perm_width: perm.map_or(0, |m| m.width),
+        perm_height: req.rows,
+        data_rows: 0,
+        main: &[],
+        prep: &[],
+        perm: &[],
+        device: None,
+        stream: Some(&src),
+        ..*req
+    };
+    quotient_streamed(&req2, &src)
 }
 
 static DEVICE_HOOKS: p3_merkle_tree::device::DeviceHooks = p3_merkle_tree::device::DeviceHooks {

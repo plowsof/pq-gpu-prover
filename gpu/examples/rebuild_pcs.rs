@@ -6,8 +6,9 @@
 //! `shrink` takes that many bits off every height (default 9: the BLAKE2s table at 2^14 rows). `set`: block (the
 //! main tables of the 42-transfer block, widths 8, 64, 920, 1968, 8, 16, and permutation tables 72 and 464) or b2
 //! (only the tables as tall as the BLAKE2s table: 1968 and 72, with two small ones; for full size on a 24 GB card).
-//! `modes`: a comma list of cpu, resident (everything kept on the card) and rebuild (default cpu,resident,rebuild);
-//! the first is the reference. P3GPU_REBUILD_CHECK=1 checks every row of the table against its inputs.
+//! `modes`: a comma list of cpu, resident (everything kept on the card), rebuild (the BLAKE2s table rebuilt from its
+//! inputs) and hosted (rebuilt, and every other matrix kept in host memory); default cpu,resident,rebuild,hosted.
+//! The first is the reference. P3GPU_REBUILD_CHECK=1 checks every row of the table against its inputs.
 use std::time::Instant;
 
 use p3_circuit::ops::Blake2sCompressCircuitRow;
@@ -125,12 +126,13 @@ fn run(pcs: &ThePcs, set: &str, shrink: usize, mode: &str) -> Run {
     let (s1, p1, secs) = pq_gpu_prover::rebuild_stats();
     let r = pq_gpu_prover::resident_stats();
     println!(
-        "{mode}: commit {commit:.2} s, open {open:.2} s; commits rebuilt {}, rebuild passes {} ({secs:.2} s in all so far); resident commits {}, declined {}, downloads {}",
+        "{mode}: commit {commit:.2} s, open {open:.2} s; commits rebuilt {}, rebuild passes {} ({secs:.2} s in all so far); resident commits {}, declined {}, downloads {}, matrices in host memory {}",
         s1 - s0,
         p1 - p0,
         r[0],
         r[1],
-        r[2]
+        r[2],
+        pq_gpu_prover::host_backed_mats()
     );
     let opened_h: Vec<u64> = opened
         .iter()
@@ -154,7 +156,7 @@ fn run(pcs: &ThePcs, set: &str, shrink: usize, mode: &str) -> Run {
 fn main() {
     let shrink = std::env::args().nth(1).and_then(|v| v.parse().ok()).unwrap_or(9usize);
     let set = std::env::args().nth(2).unwrap_or_else(|| "block".into());
-    let modes = std::env::args().nth(3).unwrap_or_else(|| "cpu,resident,rebuild".into());
+    let modes = std::env::args().nth(3).unwrap_or_else(|| "cpu,resident,rebuild,hosted".into());
     let fri = FriParameters {
         log_blowup: 1,
         log_final_poly_len: 4,
@@ -172,15 +174,12 @@ fn main() {
     for mode in modes.split(',') {
         match mode {
             "cpu" => pq_gpu_prover::disable(),
-            "resident" => {
+            "resident" | "rebuild" | "hosted" => {
                 pq_gpu_prover::set_min_words(0);
                 pq_gpu_prover::enable_resident();
-                pq_gpu_prover::enable_rebuild(usize::MAX);
-            }
-            "rebuild" => {
-                pq_gpu_prover::set_min_words(0);
-                pq_gpu_prover::enable_resident();
-                pq_gpu_prover::enable_rebuild(0);
+                pq_gpu_prover::enable_rebuild(if mode == "resident" { usize::MAX } else { 0 });
+                pq_gpu_prover::set_host_backed(mode == "hosted");
+                pq_gpu_prover::set_resident_bytes(if mode == "hosted" { 0 } else { 18 << 30 });
             }
             m => panic!("unknown mode {m}"),
         }
