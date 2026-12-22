@@ -2362,6 +2362,7 @@ fn quotient_rebuilt(req: &QuotientRequest<'_>, s: &B2Src, prep: Option<&QSrc>, p
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
         return None;
     };
+    dump_quotient(req, s, pw, qw);
     let sel: [*const u32; 4] = req.selectors.map(|s| s.as_ptr());
     let mut out = vec![0u32; req.rows * d];
     let mut s_max = std::env::var("P3GPU_QUOTIENT_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
@@ -2400,6 +2401,103 @@ fn quotient_rebuilt(req: &QuotientRequest<'_>, s: &B2Src, prep: Option<&QSrc>, p
     add(&T_Q, t0);
     Q_CALLS.fetch_add(1, Ordering::SeqCst);
     Some(out)
+}
+
+/// With P3GPU_DUMP_QUOTIENT=<file>, the first quotient over a rebuilt table is saved there for replay_b2_quotient:
+/// the shapes, the program and its constants, with no trace data.
+fn dump_quotient(req: &QuotientRequest<'_>, s: &B2Src, pw: usize, qw: usize) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(path) = std::env::var_os("P3GPU_DUMP_QUOTIENT") else { return };
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let head = [
+        req.rows, req.next_step, req.main_width, pw, qw, s.n_ops as usize, s.h as usize, s.added_bits as usize,
+        req.code.len(), req.base_consts.len(), req.ext_consts.len(),
+    ];
+    let mut w: Vec<u32> = head.iter().flat_map(|&x| [x as u32, (x as u64 >> 32) as u32]).collect();
+    w.extend_from_slice(req.code);
+    w.extend_from_slice(req.base_consts);
+    w.extend_from_slice(req.ext_consts);
+    let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+    match std::fs::write(&path, bytes) {
+        Ok(()) => eprintln!("pq-gpu-prover: quotient saved to {}", path.to_string_lossy()),
+        Err(e) => eprintln!("pq-gpu-prover: could not save the quotient: {e}"),
+    }
+}
+
+/// Replays a quotient saved with P3GPU_DUMP_QUOTIENT on random data of the same shapes (the BLAKE2s table of random
+/// compressions, random prep, perm and selectors), in column groups of at most `s_max` columns. Returns its seconds,
+/// None if it failed; under P3GPU_STATS the C side prints how they split. Data values do not change the work.
+pub fn replay_b2_quotient(path: &str, s_max: usize) -> Option<f64> {
+    init();
+    let b = std::fs::read(path).ok()?;
+    let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let u = |i: usize| w[2 * i] as usize | (w[2 * i + 1] as usize) << 32;
+    let (rows, next, mw, pw, qw, n_ops, h, added) = (u(0), u(1), u(2), u(3), u(4), u(5), u(6), u(7));
+    let (nc, nb, ne) = (u(8), u(9), u(10));
+    let code = &w[22..22 + nc];
+    let bconst = &w[22 + nc..22 + nc + nb];
+    let econst = &w[22 + nc + nb..22 + nc + nb + ne];
+    let random = |n: usize, seed: u64, field: bool| -> Vec<u32> {
+        let mut v = vec![0u32; n];
+        v.par_chunks_mut(1 << 16).enumerate().for_each(|(k, c)| {
+            let mut x = seed ^ (k as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for y in c {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *y = if field { (x % 0x7f00_0001) as u32 } else { x as u32 };
+            }
+        });
+        v
+    };
+    let inputs = random(n_ops * 28, 1, false);
+    let prep = random(rows * pw, 2, true);
+    let perm = random(rows * qw, 3, true);
+    let sels: Vec<Vec<u32>> = (0..4).map(|i| random(rows, 4 + i, true)).collect();
+    let (gcols, gcol_off, gcode, code_off) = quotient_groups(code, mw, s_max)?;
+    let g = SlotGuard::take();
+    let din = unsafe { p3g_upload(g.0, inputs.as_ptr(), inputs.len() as u64) };
+    let dp = unsafe { p3g_upload(g.0, prep.as_ptr(), prep.len() as u64) };
+    let dq = unsafe { p3g_upload(g.0, perm.as_ptr(), perm.len() as u64) };
+    let log_h = h.trailing_zeros() as usize;
+    let src = B2Src {
+        din,
+        n_ops: n_ops as u64,
+        h: h as u64,
+        added_bits: added as u32,
+        shift: word(<F as p3_field::Field>::GENERATOR),
+        g_small: word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h)),
+        g_big: word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h + added)),
+        one: word(F::ONE),
+        r2: mont_r2(),
+    };
+    let sel: Vec<*const u32> = sels.iter().map(|s| s.as_ptr()).collect();
+    let mut out = vec![0u32; rows * 8];
+    let t = std::time::Instant::now();
+    let rc = if din.is_null() || dp.is_null() || dq.is_null() {
+        1
+    } else {
+        unsafe {
+            p3g_b2_quotient(
+                g.0, &src, (gcol_off.len() - 1) as u32, gcols.as_ptr(), gcol_off.as_ptr(), gcode.as_ptr(),
+                code_off.as_ptr(), bconst.as_ptr(), nb as u64, econst.as_ptr(), (ne / 8) as u64, rows as u64,
+                next as u64, dp, pw as u64, dq, qw as u64, sel.as_ptr(), word(F::from_u32(3)), out.as_mut_ptr(),
+            )
+        }
+    };
+    let secs = t.elapsed().as_secs_f64();
+    for p in [din, dp, dq] {
+        if !p.is_null() {
+            unsafe { p3g_free(g.0, p) };
+        }
+    }
+    eprintln!(
+        "replayed quotient: 2^{} rows, groups of at most {s_max} columns: {} groups, {} instructions (one program: {})",
+        rows.trailing_zeros(), gcol_off.len() - 1, gcode.len() / 4, nc / 4
+    );
+    (rc == 0).then_some(secs)
 }
 
 /// The quotient of an AIR with a matrix kept in host memory: rows streamed through the card (quotient_streamed),
