@@ -31,7 +31,8 @@ Plonky3 on the same machine type. Proving only. Every proof verified. How the nu
 
 - One card proves a block of 80 transfers inside Monero's 120 s block time; 160 transfers take 158.7 s.
 - The card pays from 8 transfers up. A 2-transfer proof is faster on the CPU.
-- Peak host memory stops growing at one leaf. It is set by the quotient step.
+- Peak host memory stops growing at one leaf. It is set by the quotient step, where the CPU works on
+  copies of the arithmetic table's matrices.
 - One proof holds at most 42 transfers: the BLAKE2s table is then 2^23 rows, extended to 2^24, KoalaBear's largest
   evaluation domain. Above that: leaves of 40, proved one after another, then one fold.
 - One fold holds at most 4 leaves of 40: 499,504 compressions for 4. Bigger blocks need a second level of folds
@@ -53,7 +54,7 @@ Logs: [GPU](bench/block-rebuild-3090.txt), [CPU](bench/block-scaling-3090.txt).
 | main tables committed | 4.7 | GPU (3.0 of it the BLAKE2s table: rebuilt, extended, hashed) |
 | permutation traces | 2.4 | CPU |
 | permutation tables committed | 1.7 | GPU |
-| quotients | 9.6 | GPU, two tables side by side: arithmetic 9.6, BLAKE2s 8.5 |
+| quotients | 9.6 | side by side: the arithmetic table on the CPU 9.6, the BLAKE2s table on the GPU 8.5 |
 | openings and the FRI reduction | 6.0 | GPU |
 | FRI | 3.1 | GPU (2.7 of it the BLAKE2s table's opened rows, rebuilt) |
 
@@ -78,7 +79,7 @@ Each step must give the same words as Plonky3's CPU code.
 | BLAKE2s Merkle trees, tables of several heights in one tree | `p3g_tree` | `match_cpu.rs` |
 | the BLAKE2s table rebuilt from its inputs: leaves, opened rows, opening and row sums | `p3g_b2_leaves`, `p3g_b2_rows`, `p3g_b2_bary`, `p3g_b2_acc` | `gpu/examples/rebuild_pcs`: same roots, values and proof |
 | its quotient, by groups of columns, each group's program compiled with NVRTC | `p3g_b2_quotient` | block circuit, `PQT_GPU=rebuild-check` |
-| other quotients: the constraints compiled to a program run on each row | `p3g_quotient` | block circuit, `PQT_GPU=check` |
+| the small tables' quotients: the constraints compiled to a program run on each row (the arithmetic table's quotient stays on the CPU) | `p3g_quotient` | block circuit, `PQT_GPU=check` |
 | openings and FRI reduction | `p3g_bary`, `p3g_reduce` | `gpu/examples/rebuild_pcs` |
 
 ## ICICLE

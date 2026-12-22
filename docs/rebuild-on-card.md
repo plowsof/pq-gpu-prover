@@ -144,9 +144,9 @@ stays byte for byte the same (proof hash `e32ea9b5b23dc2d1`), the 8-transfer lea
 | the table committed as a stand-in of zeros instead of a copy | 28.1 s | 176.0 GB |
 
 Where the 28.1 s goes (Plonky3's spans, *measured*): building the circuit's traces 1.5 s; main commit 5.1 s (table
-leaves 3.2 s); permutation traces 2.1 s on the CPU; their commit 1.6 s; quotients 8.7 s (the table's 7.9 s: 5.3 s
-rebuilding 3,116 columns in 25 groups, 2.6 s running the compiled programs); openings 5.4 s; FRI queries 3.0 s (the
-query-rows pass 2.9 s).
+leaves 3.2 s); permutation traces 2.1 s on the CPU; their commit 1.6 s; quotients 8.7 s (side by side: the arithmetic
+table's on the CPU, 8.7 s, and this table's on the card, 7.9 s: 5.3 s rebuilding 3,116 columns in 25 groups, 2.6 s
+running the compiled programs); openings 5.4 s; FRI queries 3.0 s (the query-rows pass 2.9 s).
 
 Notes:
 - Groups: 2,747 constraints merged by shared columns into 25 groups of at most 128 columns, 3,116 columns rebuilt
@@ -184,7 +184,9 @@ the CPU's; the 8-transfer leaf also proves and verifies with the table made whol
 
 Memory sampled five times a second: 25 GB while the circuit is built and run, 52 GB while the prover is prepared, 73
 GB at the main commit, 85 GB at the permutation commit, then a peak of 136 GB in the quotient step, 108 GB of it held
-until the proof ends. The quotient step is what to cut next.
+until the proof ends. The quotient step is what to cut next: the arithmetic table's quotient runs on the CPU (only 5 of
+the 6 tables' quotients are counted on the card), which first copies its three extended matrices, 29.4 GB, twice. The
+process's memory map shows both copies: one gone after a second, one kept.
 
 ## What it could give (*estimate*)
 
