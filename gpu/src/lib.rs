@@ -408,6 +408,14 @@ pub fn sliced_ldes() -> usize {
     SLICED.load(Ordering::Relaxed)
 }
 
+fn leaves_drop(host: usize) {
+    let mut l = LEAVES.lock().unwrap();
+    while let Some(i) = l.iter().position(|e| e.host == host) {
+        let e = l.remove(i);
+        unsafe { p3g_free(0, e.dev as *mut u32) };
+    }
+}
+
 fn leaves_take(host: &[u32], rows: usize) -> Option<*mut u32> {
     let mut l = LEAVES.lock().unwrap();
     let i = l.iter().position(|e| e.host == host.as_ptr() as usize && e.words == host.len() && e.rows == rows)?;
@@ -623,6 +631,16 @@ fn tree_hook(t: &HookTypes, layers: &[HookLayer<'_>]) -> Option<Vec<Vec<u32>>> {
             if width > 0 && p.height == layers[0].computed {
                 let host = unsafe { std::slice::from_raw_parts(p.ptr.cast::<u32>(), width * p.height) };
                 given = leaves_take(host, p.height);
+            }
+        }
+    }
+    if given.is_none() {
+        // leaves made for a matrix that shares its layer with others are no use: free them now
+        for src in &srcs[0] {
+            if let Src::Raw(ps) = src {
+                for p in ps.iter() {
+                    leaves_drop(p.ptr as usize);
+                }
             }
         }
     }
