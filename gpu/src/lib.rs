@@ -106,7 +106,11 @@ extern "C" {
         slot: u32, s: *const B2Src, n_groups: u32, gcols: *const u32, gcol_off: *const u64, code: *const u32,
         code_off: *const u64, bconst: *const u32, n_bconst: u64, econst: *const u32, n_econst: u64, rows: u64,
         next: u64, prep: *const u32, pw: u64, perm: *const u32, permw: u64, sel: *const *const u32, w: u32,
-        out: *mut u32,
+        out: *mut u32, jit: *const *mut core::ffi::c_void,
+    ) -> i32;
+    fn p3g_jit_build(
+        src: *const core::ffi::c_char, n: u32, cache: *const core::ffi::c_char, fns: *mut *mut core::ffi::c_void,
+        compile_seconds: *mut f64,
     ) -> i32;
     fn p3g_bary_weights(
         slot: u32, n: u64, g: u32, omega: u32, zs: *const u32, n_z: u64, frob: *const u32, w: u32, one: u32,
@@ -2420,12 +2424,14 @@ fn quotient_rebuilt(req: &QuotientRequest<'_>, s: &B2Src, prep: Option<&QSrc>, p
         let Some((gcols, gcol_off, code, code_off)) = quotient_groups(req.code, req.main_width, s_max) else {
             break false;
         };
+        let jit = jit_kernels(&code, &code_off);
         let rc = unsafe {
             p3g_b2_quotient(
                 g.0, s, (gcol_off.len() - 1) as u32, gcols.as_ptr(), gcol_off.as_ptr(), code.as_ptr(),
                 code_off.as_ptr(), req.base_consts.as_ptr(), req.base_consts.len() as u64, req.ext_consts.as_ptr(),
                 (req.ext_consts.len() / d) as u64, req.rows as u64, req.next_step as u64, pp as *const u32,
                 pw as u64, qp as *const u32, qw as u64, sel.as_ptr(), word(F::from_u32(3)), out.as_mut_ptr(),
+                jit.as_ref().map_or(std::ptr::null(), |j| j.as_ptr() as *const *mut core::ffi::c_void),
             )
         };
         if std::env::var_os("P3GPU_STATS").is_some() {
@@ -2451,6 +2457,161 @@ fn quotient_rebuilt(req: &QuotientRequest<'_>, s: &B2Src, prep: Option<&QSrc>, p
     add(&T_Q, t0);
     Q_CALLS.fetch_add(1, Ordering::SeqCst);
     Some(out)
+}
+
+// Field helpers for compiled quotient programs: the same arithmetic as csrc/p3gpu.cu's on a GPU (mmul, madd, msub,
+// bitrev, ext_mul with x^8 = w), and the extension steps of its quotient interpreter.
+const JIT_PRELUDE: &str = r#"typedef unsigned int u32;
+typedef unsigned long long u64;
+#define P 0x7f000001u
+#define MU 0x81000001u
+__device__ __forceinline__ u32 mmul(u32 a, u32 b) {
+    u32 lo = a * b, hi = __umulhi(a, b);
+    u32 m = __umulhi(lo * MU, P);
+    u32 r = hi - m;
+    return min(r, r + P);
+}
+__device__ __forceinline__ u32 madd(u32 a, u32 b) { u32 s = a + b; return min(s, s - P); }
+__device__ __forceinline__ u32 msub(u32 a, u32 b) { u32 d = a - b; return min(d, d + P); }
+__device__ __forceinline__ u64 bitrev(u64 x, unsigned bits) { return bits ? __brevll(x) >> (64 - bits) : 0; }
+__device__ __forceinline__ void emul(u32* c, const u32* a, const u32* b, u32 w) {
+    u32 t[8];
+    for (int k = 0; k < 8; k++) t[k] = 0;
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 8; j++) {
+            u32 p = mmul(a[i], b[j]);
+            if (i + j < 8) t[i + j] = madd(t[i + j], p);
+            else t[i + j - 8] = madd(t[i + j - 8], mmul(p, w));
+        }
+    for (int k = 0; k < 8; k++) c[k] = t[k];
+}
+__device__ __forceinline__ void eload(u32* e, const u32* p) { for (int j = 0; j < 8; j++) e[j] = p[j]; }
+__device__ __forceinline__ void efromb(u32* e, u32 v) { e[0] = v; for (int j = 1; j < 8; j++) e[j] = 0; }
+__device__ __forceinline__ void eadd(u32* d, const u32* a, const u32* b) { for (int j = 0; j < 8; j++) d[j] = madd(a[j], b[j]); }
+__device__ __forceinline__ void esub(u32* d, const u32* a, const u32* b) { for (int j = 0; j < 8; j++) d[j] = msub(a[j], b[j]); }
+__device__ __forceinline__ void eneg(u32* d, const u32* a) { for (int j = 0; j < 8; j++) d[j] = msub(0u, a[j]); }
+__device__ __forceinline__ void bacc(u32* acc, const u32* c, u32 v) { for (int j = 0; j < 8; j++) acc[j] = madd(acc[j], mmul(c[j], v)); }
+__device__ __forceinline__ void eacc(u32* acc, const u32* c, const u32* e, u32 w) {
+    u32 t[8];
+    emul(t, c, e, w);
+    for (int j = 0; j < 8; j++) acc[j] = madd(acc[j], t[j]);
+}
+"#;
+
+/// The quotient's group programs (quotient_groups) as CUDA C, kernel q<g> for group g, for p3g_jit_build: the
+/// interpreter's arithmetic with main laid out column by column in a chunk of rows, registers as variables.
+fn jit_source(code: &[u32], code_off: &[u64]) -> Option<String> {
+    use p3_batch_stark::gpu_hook::op;
+    use std::fmt::Write;
+    let mut s = String::from(JIT_PRELUDE);
+    for g in 0..code_off.len() - 1 {
+        let ins = &code[code_off[g] as usize * 4..code_off[g + 1] as usize * 4];
+        let (mut nb, mut ne) = (0usize, 0usize);
+        let mut body = String::new();
+        for c in ins.chunks_exact(4) {
+            let (o, d, x, y) = (c[0], c[1] as usize, c[2] as usize, c[3] as usize);
+            let row = if y != 0 { "rn" } else { "rc" };
+            let (bregs, eregs): (&[usize], &[usize]) = match o {
+                op::B_MAIN | op::B_PREP | op::B_CONST | op::B_FIRST | op::B_LAST | op::B_TRANS => (&[d], &[]),
+                op::B_ADD | op::B_SUB | op::B_MUL => (&[d, x, y], &[]),
+                op::B_NEG => (&[d, x], &[]),
+                op::E_PERM | op::E_CONST => (&[], &[d]),
+                op::E_FROM_B => (&[x], &[d]),
+                op::E_ADD | op::E_SUB | op::E_MUL => (&[], &[d, x, y]),
+                op::E_NEG => (&[], &[d, x]),
+                op::B_ACC => (&[x], &[]),
+                op::E_ACC => (&[], &[x]),
+                _ => return None,
+            };
+            nb = bregs.iter().fold(nb, |m, &r| m.max(r + 1));
+            ne = eregs.iter().fold(ne, |m, &r| m.max(r + 1));
+            let _ = match o {
+                op::B_MAIN => writeln!(body, "b{d} = m[{x}ull * mp + t{}];", if y != 0 { " + nx" } else { "" }),
+                op::B_PREP => writeln!(body, "b{d} = prep[{row} * pw + {x}ull];"),
+                op::B_CONST => writeln!(body, "b{d} = bc[{x}];"),
+                op::B_FIRST => writeln!(body, "b{d} = s0[q];"),
+                op::B_LAST => writeln!(body, "b{d} = s1[q];"),
+                op::B_TRANS => writeln!(body, "b{d} = s2[q];"),
+                op::B_ADD => writeln!(body, "b{d} = madd(b{x}, b{y});"),
+                op::B_SUB => writeln!(body, "b{d} = msub(b{x}, b{y});"),
+                op::B_MUL => writeln!(body, "b{d} = mmul(b{x}, b{y});"),
+                op::B_NEG => writeln!(body, "b{d} = msub(0u, b{x});"),
+                op::E_PERM => writeln!(body, "eload(e{d}, perm + {row} * permw + {}ull);", x * 8),
+                op::E_CONST => writeln!(body, "eload(e{d}, ec + {}ull);", x * 8),
+                op::E_FROM_B => writeln!(body, "efromb(e{d}, b{x});"),
+                op::E_ADD => writeln!(body, "eadd(e{d}, e{x}, e{y});"),
+                op::E_SUB => writeln!(body, "esub(e{d}, e{x}, e{y});"),
+                op::E_MUL => writeln!(body, "emul(e{d}, e{x}, e{y}, w);"),
+                op::E_NEG => writeln!(body, "eneg(e{d}, e{x});"),
+                op::B_ACC => writeln!(body, "bacc(acc, ec + {}ull, b{x});", y * 8),
+                _ => writeln!(body, "eacc(acc, ec + {}ull, e{x}, w);", y * 8),
+            };
+        }
+        let _ = writeln!(
+            s,
+            "extern \"C\" __global__ void __launch_bounds__(128) q{g}(const u32* __restrict__ m, u64 mp, \
+             const u32* __restrict__ prep, u64 pw, const u32* __restrict__ perm, u64 permw, \
+             const u32* __restrict__ s0, const u32* __restrict__ s1, const u32* __restrict__ s2, \
+             const u32* __restrict__ s3, const u32* __restrict__ bc, const u32* __restrict__ ec, u32 w, \
+             u32* __restrict__ out, u64 r0, u64 n, u64 nx, u64 rows, unsigned lr) {{\n\
+             u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;\nif (t >= n) return;\nu64 q = t + r0;\n\
+             u64 rc = bitrev(q, lr), rn = bitrev((q + nx) & (rows - 1), lr);\n(void)rc; (void)rn;\n\
+             u32 acc[8] = {{0, 0, 0, 0, 0, 0, 0, 0}};"
+        );
+        for r in 0..nb {
+            let _ = writeln!(s, "u32 b{r} = 0;");
+        }
+        for r in 0..ne {
+            let _ = writeln!(s, "u32 e{r}[8];");
+        }
+        s.push_str(&body);
+        s.push_str("u32 inv = s3[q];\nfor (int j = 0; j < 8; j++) out[q * 8 + j] = madd(out[q * 8 + j], mmul(acc[j], inv));\n}\n");
+    }
+    Some(s)
+}
+
+/// The kernels for a quotient's group programs: compiled once (P3GPU_QUOTIENT_JIT=0 turns this off) and kept, in
+/// this process and as a cubin under P3GPU_JIT_CACHE (default: a folder in the temp directory). None: use the
+/// interpreter.
+fn jit_kernels(code: &[u32], code_off: &[u64]) -> Option<Vec<usize>> {
+    static KEPT: Mutex<Option<std::collections::HashMap<u64, Vec<usize>>>> = Mutex::new(None);
+    if std::env::var("P3GPU_QUOTIENT_JIT").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let src = jit_source(code, code_off)?;
+    let key = src.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    let mut kept = KEPT.lock().unwrap();
+    let kept = kept.get_or_insert_with(Default::default);
+    if let Some(k) = kept.get(&key) {
+        return Some(k.clone());
+    }
+    let dir = std::env::var_os("P3GPU_JIT_CACHE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("pq-gpu-prover-jit"));
+    let _ = std::fs::create_dir_all(&dir);
+    let cache = std::ffi::CString::new(dir.join(format!("{key:016x}.cubin")).to_string_lossy().as_bytes()).ok()?;
+    let csrc = std::ffi::CString::new(src).ok()?;
+    let n = code_off.len() - 1;
+    let mut fns = vec![0usize; n];
+    let mut secs = 0.0;
+    init();
+    let rc = unsafe {
+        p3g_jit_build(csrc.as_ptr(), n as u32, cache.as_ptr(), fns.as_mut_ptr() as *mut *mut core::ffi::c_void, &mut secs)
+    };
+    if std::env::var_os("P3GPU_STATS").is_some() {
+        if rc != 0 {
+            eprintln!("pq-gpu-prover: the quotient's programs did not compile; the interpreter runs them");
+        } else if secs > 0.0 {
+            eprintln!("pq-gpu-prover: compiled the quotient's {n} programs in {secs:.1} s");
+        } else {
+            eprintln!("pq-gpu-prover: loaded the quotient's {n} compiled programs");
+        }
+    }
+    if rc != 0 {
+        return None;
+    }
+    kept.insert(key, fns.clone());
+    Some(fns)
 }
 
 /// With P3GPU_DUMP_QUOTIENT=<file>, the first quotient over a rebuilt table is saved there for replay_b2_quotient:
@@ -2525,6 +2686,7 @@ pub fn replay_b2_quotient(path: &str, s_max: usize) -> Option<f64> {
     };
     let sel: Vec<*const u32> = sels.iter().map(|s| s.as_ptr()).collect();
     let mut out = vec![0u32; rows * 8];
+    let jit = jit_kernels(&gcode, &code_off);
     let t = std::time::Instant::now();
     let rc = if din.is_null() || dp.is_null() || dq.is_null() {
         1
@@ -2534,6 +2696,7 @@ pub fn replay_b2_quotient(path: &str, s_max: usize) -> Option<f64> {
                 g.0, &src, (gcol_off.len() - 1) as u32, gcols.as_ptr(), gcol_off.as_ptr(), gcode.as_ptr(),
                 code_off.as_ptr(), bconst.as_ptr(), nb as u64, econst.as_ptr(), (ne / 8) as u64, rows as u64,
                 next as u64, dp, pw as u64, dq, qw as u64, sel.as_ptr(), word(F::from_u32(3)), out.as_mut_ptr(),
+                jit.as_ref().map_or(std::ptr::null(), |j| j.as_ptr() as *const *mut core::ffi::c_void),
             )
         }
     };
@@ -2543,8 +2706,11 @@ pub fn replay_b2_quotient(path: &str, s_max: usize) -> Option<f64> {
             unsafe { p3g_free(g.0, p) };
         }
     }
+    // the same for any grouping, compiled or not
+    let digest = out.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ v as u64).wrapping_mul(0x0100_0000_01b3));
     eprintln!(
-        "replayed quotient: 2^{} rows, groups of at most {s_max} columns: {} groups, {} instructions (one program: {})",
+        "replayed quotient: 2^{} rows, groups of at most {s_max} columns: {} groups, {} instructions (one program: {}), \
+         result {digest:016x}",
         rows.trailing_zeros(), gcol_off.len() - 1, gcode.len() / 4, nc / 4
     );
     (rc == 0).then_some(secs)

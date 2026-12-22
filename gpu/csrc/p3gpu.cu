@@ -23,6 +23,10 @@ typedef uint64_t u64;
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#include <cuda.h>
+#include <nvrtc.h>
+#include <string>
+#include <vector>
 #define FN __host__ __device__ __forceinline__
 #define DEV __device__ __forceinline__
 #define CONSTMEM __constant__
@@ -2977,6 +2981,103 @@ int p3g_b2_download(u32 si, const B2Src* s, unsigned slice_cols, u32* out) {
 // columns are dropped. The constants, the selectors (host) and prep and perm (device, bit-reversed LDEs as in
 // p3g_quotient_dev, or null) are shared by every group. rows extension values into out (host).
 #ifdef __CUDACC__
+// Driver calls for compiled programs, looked up through the runtime so that nothing links libcuda.
+struct Drv {
+    CUresult (*load)(CUmodule*, const void*);
+    CUresult (*get)(CUfunction*, CUmodule, const char*);
+    CUresult (*run)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void**,
+                    void**);
+};
+static const Drv* drv() {
+    static Drv d;
+    static bool ok = false;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        void *a = 0, *b = 0, *c = 0;
+        cudaGetDriverEntryPoint("cuModuleLoadData", &a, cudaEnableDefault);
+        cudaGetDriverEntryPoint("cuModuleGetFunction", &b, cudaEnableDefault);
+        cudaGetDriverEntryPoint("cuLaunchKernel", &c, cudaEnableDefault);
+        d.load = (CUresult(*)(CUmodule*, const void*))a;
+        d.get = (CUresult(*)(CUfunction*, CUmodule, const char*))b;
+        d.run = (CUresult(*)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,
+                             void**, void**))c;
+        ok = a && b && c;
+    });
+    return ok ? &d : 0;
+}
+#endif
+// Compiles src (CUDA C whose kernels are q0 .. q{n-1}) for this device with NVRTC, or loads the cubin from cache (a
+// file path, may be null; written after a compile), and puts the n kernels in fns. Non-zero on failure.
+int p3g_jit_build(const char* src, u32 n, const char* cache, void** fns, double* compile_seconds) {
+    *compile_seconds = 0;
+#ifdef __CUDACC__
+    std::vector<char> bin;
+    if (cache) {
+        if (FILE* f = fopen(cache, "rb")) {
+            fseek(f, 0, SEEK_END);
+            long len = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (len > 0) {
+                bin.resize((size_t)len);
+                if (fread(bin.data(), 1, bin.size(), f) != bin.size()) bin.clear();
+            }
+            fclose(f);
+        }
+    }
+    if (bin.empty()) {
+        double t0 = now_s();
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceProp pr;
+        if (cudaGetDeviceProperties(&pr, dev) != cudaSuccess) return 1;
+        char arch[48];
+        snprintf(arch, sizeof arch, "--gpu-architecture=sm_%d%d", pr.major, pr.minor);
+        nvrtcProgram prog;
+        if (nvrtcCreateProgram(&prog, src, "quotient.cu", 0, 0, 0) != NVRTC_SUCCESS) return 1;
+        const char* opts[] = {arch, "--std=c++14"};
+        nvrtcResult r = nvrtcCompileProgram(prog, 2, opts);
+        if (r != NVRTC_SUCCESS) {
+            size_t ls = 0;
+            nvrtcGetProgramLogSize(prog, &ls);
+            std::string log(ls, '\0');
+            nvrtcGetProgramLog(prog, &log[0]);
+            fprintf(stderr, "pq-gpu-prover: compiling the quotient failed: %.2000s\n", log.c_str());
+            nvrtcDestroyProgram(&prog);
+            return 1;
+        }
+        size_t bs = 0;
+        nvrtcGetCUBINSize(prog, &bs);
+        bin.resize(bs);
+        nvrtcGetCUBIN(prog, bin.data());
+        nvrtcDestroyProgram(&prog);
+        *compile_seconds = now_s() - t0;
+        if (cache && bs) {
+            std::string tmp = std::string(cache) + ".tmp";
+            if (FILE* f = fopen(tmp.c_str(), "wb")) {
+                bool ok = fwrite(bin.data(), 1, bin.size(), f) == bin.size();
+                if (fclose(f) == 0 && ok) rename(tmp.c_str(), cache);
+            }
+        }
+    }
+    cudaFree(0);  // the runtime's context, current on this thread
+    const Drv* d = drv();
+    CUmodule mod;
+    if (!d || d->load(&mod, bin.data()) != CUDA_SUCCESS) return 1;
+    for (u32 i = 0; i < n; i++) {
+        char name[24];
+        snprintf(name, sizeof name, "q%u", i);
+        CUfunction f;
+        if (d->get(&f, mod, name) != CUDA_SUCCESS) return 1;
+        fns[i] = (void*)f;
+    }
+    return 0;
+#else
+    (void)src; (void)n; (void)cache; (void)fns;
+    return 1;
+#endif
+}
+
+#ifdef __CUDACC__
 __global__ void colnat_kernel(const u32* src, u32* dst, unsigned log, unsigned w, u64 r0, u64 n, u64 pitch) {
     __shared__ u32 tile[32][33];
     u64 j0 = (u64)blockIdx.x * 32, mask = (1ull << log) - 1;
@@ -3003,10 +3104,11 @@ static void colnat(Slot* c, const u32* src, u32* dst, unsigned log, unsigned w, 
 #endif
 }
 
+// jit, if not null: each group's program compiled (p3g_jit_build), used in place of the interpreter.
 int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, const u64* gcol_off, const u32* code,
                     const u64* code_off, const u32* bconst, u64 n_bconst, const u32* econst, u64 n_econst, u64 rows,
                     u64 next, const u32* prep, u64 pw, const u32* perm, u64 permw, const u32* const* sel, u32 w,
-                    u32* out) {
+                    u32* out, void* const* jit) {
     Slot* c = slot(si);
     c->err = 0;
     double t0 = now_s();
@@ -3083,6 +3185,22 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
                     t_lay += now_s() - t1;
                 }
                 k.r0 = r0;
+#ifdef __CUDACC__
+                if (jit && !c->err) {
+                    const u32* mp = mt;
+                    const u32 *s0 = (const u32*)up[3].d, *s1 = (const u32*)up[4].d, *s2 = (const u32*)up[5].d,
+                              *s3 = (const u32*)up[6].d, *bc = (const u32*)up[1].d, *ec = (const u32*)up[2].d;
+                    u64 pitch = k.mpitch, rr = r0, nn = ch, nx = next, nr = rows;
+                    unsigned lr = log_rows;
+                    void* args[] = {&mp, &pitch, &prep, &pw, &perm, &permw, &s0, &s1, &s2, &s3, &bc, &ec, &w, &dout,
+                                    &rr, &nn, &nx, &nr, &lr};
+                    const Drv* d = drv();
+                    if (!d || d->run((CUfunction)jit[g], (unsigned)((ch + 127) / 128), 1, 1, 128, 1, 1, 0,
+                                     (CUstream)c->s, args, 0) != CUDA_SUCCESS)
+                        c->err = 1;
+                    continue;
+                }
+#endif
                 if (!c->err) launch_quotient(c, k, ch, code + code_off[g] * 4);
             }
             if (!mt) c->err = 1;
