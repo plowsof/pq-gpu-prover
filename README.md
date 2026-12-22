@@ -36,8 +36,10 @@ Two metrics, both seconds instead of a block proof's minutes, both checked again
   for cell.
 
 Both count billions of extended cells per second at the reference shape: 2^20 rows by 1968 columns (the block
-circuit's BLAKE2s table) at blowup 2, 4.13 billion cells. RTX 4090 against the same box's CPU, an AMD EPYC 7B13 on
-30 threads (Plonky3 on every core). Every attempt is logged, kept or not.
+circuit's BLAKE2s table) at blowup 2, 4.13 billion cells. Up to attempt 15: RTX 4090 against the same box's CPU,
+an AMD EPYC 7B13 on 30 threads (Plonky3 on every core). From attempt 16: RTX 5090, whose box has only an 8-core
+Ryzen 7 7800X3D (0.30 in the CPU column); the GPU / CPU column there divides by the EPYC 7B13's 0.730, the
+strongest CPU measured on this table. Every attempt is logged, kept or not.
 
 | attempt | metric | GPU | CPU | GPU / CPU |
 |---|---|---|---|---|
@@ -54,15 +56,24 @@ circuit's BLAKE2s table) at blowup 2, 4.13 billion cells. RTX 4090 against the s
 | NTT: tile twiddles in shared memory (no gain) | from inputs | 19.063 | 0.726 | 26.3 |
 | LDE out of place in two column slices, fused last inverse + twist + first forward pass (card power-capped) | from inputs | 15.059 | 0.732 | 20.6 |
 | plus NTT stages 3 at a time in registers | from inputs | 23.306 | 0.728 | 32.0 |
+| RTX 5090, same code (baseline on the new card) | from inputs | 35.353 | 0.294 | 48.4 |
+| last forward pass fused with the leaf hashes; shared twiddle tables; 32-bit Montgomery multiply; two emit blocks per SM | from inputs | 45.492 | 0.297 | 62.3 |
 
-Where the 0.177 s of the last attempt goes: inputs to the card 0.001 s; per column slice (two of them) the table
-0.005 s, the inverse NTT's first pass 0.016 s and the fused pass 0.034 s; the last forward pass over the whole LDE
-0.049 s; the Merkle tree 0.019 s. The plain NTT passes run at about 650 GB/s, some 70% of the card's memory
-bandwidth.
+Where the 0.091 s of the last attempt (RTX 5090) goes: inputs to the card under 0.001 s; per column slice (two of
+them) the table 0.003 s, the inverse NTT's first pass 0.008 s and the fused emit pass 0.017 s; then one pass over
+the whole LDE that does the last forward NTT stages and the leaf hashes together, 0.035 s; the tree above the
+leaves under 0.001 s. All of it moves about 83 GB through device memory, 0.046 s at the card's 1.79 TB/s, so the
+card's limit for this table is about twice the current speed.
 
-This rented card is power and thermal capped (its counters show hours of thermal slowdown, and the container may
-not change clocks or the power limit): about half the processes run the compute-heavy fused pass at half speed,
-0.27 s in all, 15.1 billion cells/s. Every run is logged, capped or not.
+What the tests showed on the way (timings with a pass's stores or arithmetic removed): the passes that do the
+most arithmetic are limited by arithmetic and by the SM waiting on its own loads, not by memory bandwidth. Wider
+reads (16 columns, 64 bytes a row) gained 2%; shared twiddle tables and the 32-bit multiply gained 10%; letting
+two blocks share an SM, so one computes while the other loads, gained 4% more.
+
+The RTX 4090 box used up to attempt 15 is power and thermal capped (its counters show hours of thermal slowdown,
+and the container may not change clocks or the power limit): about half its processes ran the fused pass at half
+speed, 15.1 billion cells/s instead of 23.3. The RTX 5090 runs cool and steady. None of the changes is specific to
+the 5090.
 
 With the table in host memory, copying it over PCIe (8.25 GB, about 0.42 s) caps the GPU near 12 billion cells/s;
 built on the card, only 12 MB of inputs cross. For scale, an AMD EPYC 9684X (Zen 4, 32 cores) commits the same
@@ -72,10 +83,10 @@ table at 0.84 billion cells/s.
 ```mermaid
 xychart-beta
     title "Billion extended cells per second, attempt by attempt (bars: GPU, line: CPU)"
-    x-axis "attempt" [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
-    y-axis "billion cells/s" 0 --> 27
-    bar [0.344,0.332,1.999,2.408,4.744,5.343,6.044,13.772,15.546,15.530,18.896,19.063,15.059,23.281,23.306]
-    line [0.440,0.448,0.767,0.764,0.770,0.823,0.777,0.719,0.730,0.747,0.730,0.726,0.732,0.745,0.728]
+    x-axis "attempt" [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]
+    y-axis "billion cells/s" 0 --> 53
+    bar [0.344,0.332,1.999,2.408,4.744,5.343,6.044,13.772,15.546,15.530,18.896,19.063,15.059,23.281,23.306,35.353,45.492,45.405]
+    line [0.440,0.448,0.767,0.764,0.770,0.823,0.777,0.719,0.730,0.747,0.730,0.726,0.732,0.745,0.728,0.294,0.297,0.296]
 ```
 <!-- end chart -->
 

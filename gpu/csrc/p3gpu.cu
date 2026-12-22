@@ -43,7 +43,17 @@ FN u32 mred(u64 x) {
     u32 hi = (u32)((x - u) >> 32);
     return x < u ? hi + P : hi;
 }
-FN u32 mmul(u32 a, u32 b) { return mred((u64)a * b); }
+FN u32 mmul(u32 a, u32 b) {
+#if defined(__CUDA_ARCH__) && !defined(MMUL64)
+    // The low halves of a b and t P are equal by the choice of t, so only the high halves are needed.
+    u32 lo = a * b, hi = __umulhi(a, b);
+    u32 m = __umulhi(lo * MU, P);
+    u32 r = hi - m;
+    return hi < m ? r + P : r;
+#else
+    return mred((u64)a * b);
+#endif
+}
 FN u32 madd(u32 a, u32 b) {
     u32 s = a + b;
     return s >= P ? s - P : s;
@@ -79,6 +89,7 @@ struct Slot {
     int err;
     u32* dev_in;   // set by p3g_blake2s_table: the next p3g_lde reads (and frees) this device input
     u32* dev_big;  // with dev_in: the LDE's buffer, dev_in being its last block (the LDE is then made in place)
+    u32* leaves;   // set by p3g_blake2s_lde: the leaf digests of its LDE, which the next p3g_tree takes as layer 0
     u32* pin;
     size_t pin_words;
     double t[9];  // seconds: LDE copy in, kernels, copy out; tree copy in, kernels, copy out; quotient the same
@@ -642,22 +653,32 @@ static const u32* powers(Slot* c, u64 n, u32 base, u32 one) {
 #define NTT_THREADS 512
 #endif
 
+
 #ifdef __CUDACC__
 extern "C++" {
 // DIF stages llm = k-1 .. 0 on a shared tile of 2^k rows by NTT_TILE columns, up to three stages per trip through
 // shared memory: a thread takes 2^r rows (spacing 2^(llm_low)) of one column into registers and does r stages there.
 // The twiddle of stage llm at local index kl is tw[((kl << log_s) + lo) << (log_n - 1 - llm - log_s)].
-template <int R>
+// Shared tile position of (row, column): row * S + column; with SW = 1, 4-word groups of a row swapped by bit 2 of
+// the row, so that 8 threads reading 16 bytes of 8 consecutive rows (S = 8) hit 32 different banks.
+// SW = 2 (S = 16): 4-word groups swapped by bits 1, 2 of the row, the same for 16-byte reads of 16-word rows.
+template <int S, int SW>
+__device__ __forceinline__ u32 tpos(u32 row, u32 cc) {
+    return row * S + (SW == 1   ? ((((cc >> 2) ^ ((row >> 2) & 1)) << 2) | (cc & 3))
+                      : SW == 2 ? ((((cc >> 2) ^ ((row >> 1) & 3)) << 2) | (cc & 3))
+                                : cc);
+}
+template <int R, int C = NTT_TILE, int S = NTT_TILE, int SW = 0, int TS = 0>
 __device__ __forceinline__ void tile_round(u32* t, u32 rows, unsigned top, const u32* tw, unsigned log_n,
                                            unsigned log_s, u64 lo) {
     unsigned llo = top - R;
     u32 step = 1u << llo;
-    for (u32 gi = threadIdx.x; gi < (rows >> R) * NTT_TILE; gi += blockDim.x) {
-        u32 cc = gi % NTT_TILE, gg = gi / NTT_TILE;
+    for (u32 gi = threadIdx.x; gi < (rows >> R) * C; gi += blockDim.x) {
+        u32 cc = gi % C, gg = gi / C;
         u32 base = ((gg >> llo) << top) | (gg & (step - 1));
         u32 v[1 << R];
 #pragma unroll
-        for (int q = 0; q < (1 << R); q++) v[q] = t[(base + q * step) * NTT_TILE + cc];
+        for (int q = 0; q < (1 << R); q++) v[q] = t[tpos<S, SW>(base + q * step, cc)];
 #pragma unroll
         for (int st = R - 1; st >= 0; st--) {
             unsigned llm = llo + st;
@@ -667,27 +688,40 @@ __device__ __forceinline__ void tile_round(u32* t, u32 rows, unsigned top, const
                 if (q & (1 << st)) continue;
                 u32 i0 = base + q * step;
                 u32 kl = i0 & ((1u << llm) - 1);
-                u32 f = tw[(((u64)kl << log_s) + lo) << log_stride];
+                u32 f = TS ? tw[(1u << llm) - 1 + kl] : tw[(((u64)kl << log_s) + lo) << log_stride];
                 u32 a = v[q], b = v[q | (1 << st)];
                 v[q] = madd(a, b);
                 v[q | (1 << st)] = mmul(msub(a, b), f);
             }
         }
 #pragma unroll
-        for (int q = 0; q < (1 << R); q++) t[(base + q * step) * NTT_TILE + cc] = v[q];
+        for (int q = 0; q < (1 << R); q++) t[tpos<S, SW>(base + q * step, cc)] = v[q];
     }
 }
+template <int C = NTT_TILE, int S = NTT_TILE, int SW = 0, int TS = 0>
 __device__ __forceinline__ void tile_stages(u32* t, unsigned k, const u32* tw, unsigned log_n, unsigned log_s, u64 lo) {
     u32 rows = 1u << k;
     unsigned top = k;
     while (top > 0) {
-        if (top >= 3) { tile_round<3>(t, rows, top, tw, log_n, log_s, lo); top -= 3; }
-        else if (top == 2) { tile_round<2>(t, rows, top, tw, log_n, log_s, lo); top = 0; }
-        else { tile_round<1>(t, rows, top, tw, log_n, log_s, lo); top = 0; }
+        if (top >= 3) { tile_round<3, C, S, SW, TS>(t, rows, top, tw, log_n, log_s, lo); top -= 3; }
+        else if (top == 2) { tile_round<2, C, S, SW, TS>(t, rows, top, tw, log_n, log_s, lo); top = 0; }
+        else { tile_round<1, C, S, SW, TS>(t, rows, top, tw, log_n, log_s, lo); top = 0; }
         __syncthreads();
     }
 }
+// The 2^k - 1 twiddles of a tile's stages into shared memory, stage llm's at twl[2^llm - 1 + kl].
+__device__ __forceinline__ void tile_twiddles(u32* twl, unsigned k, const u32* tw, unsigned log_n, unsigned log_s,
+                                              u64 lo) {
+    for (u32 e = threadIdx.x; e + 1 < (1u << k); e += blockDim.x) {
+        unsigned llm = 31 - __clz(e + 1);
+        u32 kl = e + 1 - (1u << llm);
+        twl[e] = tw[(((u64)kl << log_s) + lo) << (log_n - 1 - llm - log_s)];
+    }
+}
 }  // extern "C++"
+#endif
+#ifndef TWS
+#define TWS 1  // twiddles from shared tables in the fused kernels
 #endif
 
 // With tw_src set, the first pass also does the twist (TwistK below) as it loads: row r of the output, in block
@@ -733,7 +767,8 @@ __global__ void dif_pass_kernel(u32* x, const u32* tw, unsigned log_n, u64 w, un
     }
     __syncthreads();
 #if NTT_REGS
-    tile_stages(t, k, tw, log_n, log_s, lo);
+    if (TWS) tile_stages<NTT_TILE, NTT_TILE, 0, 1>(t, k, twl, log_n, log_s, lo);
+    else tile_stages(t, k, tw, log_n, log_s, lo);
 #else
     for (unsigned llm = k; llm-- > 0;) {
         u32 lm = 1u << llm;
@@ -981,7 +1016,13 @@ int p3g_tree(u32 si, const PartRef* parts, const u32* first, const u32* count, c
     h2d(c, dparts, parts, n_parts * sizeof(PartRef));
 
     u32** layers = (u32**)calloc(n_layers, sizeof(u32*));
+    u32* given = c->leaves;  // layer 0 already made (p3g_blake2s_lde)
+    c->leaves = 0;
     for (u32 l = 0; l < n_layers && !c->err; l++) {
+        if (l == 0 && given) {
+            layers[0] = given;
+            continue;
+        }
         layers[l] = (u32*)dalloc(c, padded[l] * TD * 4);
         dzero(c, layers[l], padded[l] * TD * 4);
         if (c->err) break;
@@ -1678,8 +1719,11 @@ int p3g_blake2s_table(u32 si, const u32* inputs, u64 n_ops, u64 height, unsigned
 // forward passes then run over the whole LDE. Nothing is permuted in device memory, and the table never shares
 // the card with a whole copy of itself.
 #ifdef __CUDACC__
-#define EMIT_THREADS 1024
+#ifndef EMIT_THREADS
+#define EMIT_THREADS 512  // two blocks an SM, so one block's loads overlap the other's arithmetic
+#endif
 #define EMIT_PER (NTT_TILE * (1 << NTT_LOG) / EMIT_THREADS)
+#define EMIT_MINB (EMIT_THREADS <= 512 ? 2 : 1)  // blocks an SM should hold
 // The twist factor of coefficient i = l S + lo in block j is c^i, c = shift g_big^bitrev(j): c^lo (one a tile)
 // times (c^S)^l, which depends on j and l only: tl[j << k | l].
 struct TwistRowsK {
@@ -1694,10 +1738,12 @@ struct TwistRowsK {
     }
 };
 
-__global__ void __launch_bounds__(EMIT_THREADS) lde_emit_kernel(const u32* tmp, unsigned cw, u32* out, unsigned W, unsigned c0, unsigned log_h,
+__global__ void __launch_bounds__(EMIT_THREADS, EMIT_MINB) lde_emit_kernel(const u32* tmp, unsigned cw, u32* out, unsigned W, unsigned c0, unsigned log_h,
                                 unsigned k, const u32* itw, const u32* ftw, const u32* sp, const u32* gp,
                                 unsigned added, u32 inv_h, unsigned col_groups, const u32* tl) {
     extern __shared__ u32 t[];
+    u32* itl = t + (NTT_TILE << k);  // the inverse pass's twiddles, then the forward pass's
+    u32* ftl = itl + (1u << k);
     u32 rows = 1u << k;
     u32 chunk = blockIdx.x / col_groups;
     unsigned cg = blockIdx.x - chunk * col_groups;
@@ -1712,7 +1758,13 @@ __global__ void __launch_bounds__(EMIT_THREADS) lde_emit_kernel(const u32* tmp, 
         t[e] = cc < cols ? tmp[(base + l) * cw + cc0 + cc] : 0;
     }
     __syncthreads();
-    tile_stages(t, k, itw, log_h, 0, 0);
+    if (TWS) {
+        tile_twiddles(itl, k, itw, log_h, 0, 0);
+        tile_twiddles(ftl, k, ftw, log_big, log_S, bitrev(chunk, log_S));
+    }
+    __syncthreads();
+    if (TWS) tile_stages<NTT_TILE, NTT_TILE, 0, 1>(t, k, itl, log_h, 0, 0);
+    else tile_stages(t, k, itw, log_h, 0, 0);
     // the coefficients, by natural local index l, in registers (EMIT_PER a thread)
     u64 lo = bitrev(chunk, log_S);
     u32 coef[EMIT_PER];
@@ -1733,7 +1785,8 @@ __global__ void __launch_bounds__(EMIT_THREADS) lde_emit_kernel(const u32* tmp, 
         }
         __syncthreads();
         // the first forward pass of block j: half-sizes 2^(k-1) S .. S
-        tile_stages(t, k, ftw, log_big, log_S, lo);
+        if (TWS) tile_stages<NTT_TILE, NTT_TILE, 0, 1>(t, k, ftl, log_big, log_S, lo);
+        else tile_stages(t, k, ftw, log_big, log_S, lo);
         for (u32 e = threadIdx.x; e < rows * NTT_TILE; e += blockDim.x) {
             u32 l = e / NTT_TILE, cc = e % NTT_TILE;
             if (cc < cols) out[(j * h + ((u64)l << log_S) + lo) * W + c0 + cc0 + cc] = t[e];
@@ -1759,6 +1812,92 @@ static void dif_passes(Slot* c, u32* d, u64 n, u64 w, const u32* dtw, unsigned l
         stages -= k;
         passes--;
     }
+}
+
+// The last forward pass (2^NTT_LOG consecutive rows a block, stride 1) fused with the leaf hashes: the block takes
+// its rows FL_C columns (64 bytes) at a time, does the pass's stages on them in shared memory, writes them back,
+// and each thread absorbs its row's piece into that row's BLAKE2s state. The leaves then cost no second read of
+// the LDE. Needs a width that is a multiple of FL_C and 16-byte aligned rows.
+#define FL_C 16
+#define FL_S 17  // row stride in shared memory: odd, so threads reading their own rows hit different banks
+#define FL_THREADS (1 << NTT_LOG)
+__global__ void __launch_bounds__(FL_THREADS, 1) last_pass_leaf_kernel(u32* x, const u32* tw, unsigned log_n,
+                                                                       unsigned W, u32* leaves) {
+    extern __shared__ u32 t[];
+    const u32 rows = 1u << NTT_LOG;
+    u32* twl = t + rows * FL_S;
+    u64 base = (u64)blockIdx.x << NTT_LOG;
+    u32 h[8], blk[16];
+    b2_init(h);
+    unsigned chunks = W / FL_C;
+    if (TWS) tile_twiddles(twl, NTT_LOG, tw, log_n, 0, 0);
+    for (unsigned ch = 0; ch < chunks; ch++) {
+        unsigned c0 = ch * FL_C;
+        for (u32 e = threadIdx.x; e < rows * (FL_C / 4); e += FL_THREADS) {
+            u32 l = e / (FL_C / 4), p = e % (FL_C / 4);
+            uint4 q = *(const uint4*)(x + (base + l) * W + c0 + 4 * p);
+            u32* d = t + l * FL_S + 4 * p;
+            d[0] = q.x; d[1] = q.y; d[2] = q.z; d[3] = q.w;
+        }
+        __syncthreads();
+        if (TWS) tile_stages<FL_C, FL_S, 0, 1>(t, NTT_LOG, twl, log_n, 0, 0);
+        else tile_stages<FL_C, FL_S>(t, NTT_LOG, tw, log_n, 0, 0);
+        for (u32 e = threadIdx.x; e < rows * (FL_C / 4); e += FL_THREADS) {
+            u32 l = e / (FL_C / 4), p = e % (FL_C / 4);
+            const u32* d = t + l * FL_S + 4 * p;
+            *(uint4*)(x + (base + l) * W + c0 + 4 * p) = make_uint4(d[0], d[1], d[2], d[3]);
+        }
+#pragma unroll
+        for (int k = 0; k < 16; k++) blk[k] = t[threadIdx.x * FL_S + k];
+        b2_compress(h, blk, (u64)(c0 + FL_C) * 4, ch + 1 == chunks);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < TD; j++) leaves[(base + threadIdx.x) * TD + j] = h[j];
+}
+
+// The same, but once each thread has its row's 16 words in registers the next chunk is copied into the tile
+// (cp.async) while the rows are hashed. The tile rows are 16 words, swizzled (SW = 2) so the copies stay 16-byte
+// aligned and 16-byte reads of whole rows stay free of bank conflicts.
+__device__ __forceinline__ void fl_fetch(u32* t, const u32* x, u64 base, unsigned W, unsigned c0) {
+    for (u32 e = threadIdx.x; e < (1u << NTT_LOG) * (FL_C / 4); e += FL_THREADS) {
+        u32 l = e / (FL_C / 4), p = e % (FL_C / 4);
+        unsigned sa = (unsigned)__cvta_generic_to_shared(t + tpos<FL_C, 2>(l, 4 * p));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(x + (base + l) * W + c0 + 4 * p));
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+__global__ void __launch_bounds__(FL_THREADS, 1) last_pass_leaf_pf_kernel(u32* x, const u32* tw, unsigned log_n,
+                                                                          unsigned W, u32* leaves) {
+    extern __shared__ u32 t[];
+    const u32 rows = 1u << NTT_LOG;
+    u32* twl = t + rows * FL_C;
+    u64 base = (u64)blockIdx.x << NTT_LOG;
+    u32 h[8], blk[16];
+    b2_init(h);
+    unsigned chunks = W / FL_C;
+    tile_twiddles(twl, NTT_LOG, tw, log_n, 0, 0);
+    fl_fetch(t, x, base, W, 0);
+    for (unsigned ch = 0; ch < chunks; ch++) {
+        unsigned c0 = ch * FL_C;
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        tile_stages<FL_C, FL_C, 2, 1>(t, NTT_LOG, twl, log_n, 0, 0);
+        for (u32 e = threadIdx.x; e < rows * (FL_C / 4); e += FL_THREADS) {
+            u32 l = e / (FL_C / 4), p = e % (FL_C / 4);
+            *(uint4*)(x + (base + l) * W + c0 + 4 * p) = *(const uint4*)(t + tpos<FL_C, 2>(l, 4 * p));
+        }
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+            uint4 q = *(const uint4*)(t + tpos<FL_C, 2>(threadIdx.x, 4 * p));
+            blk[4 * p] = q.x; blk[4 * p + 1] = q.y; blk[4 * p + 2] = q.z; blk[4 * p + 3] = q.w;
+        }
+        __syncthreads();
+        if (ch + 1 < chunks) fl_fetch(t, x, base, W, c0 + FL_C);
+        b2_compress(h, blk, (u64)(c0 + FL_C) * 4, ch + 1 == chunks);
+    }
+#pragma unroll
+    for (int j = 0; j < TD; j++) leaves[(base + threadIdx.x) * TD + j] = h[j];
 }
 #endif
 
@@ -1823,7 +1962,7 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
     static bool attr = false;
     if (!attr) {
         cudaFuncSetAttribute(lde_emit_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             (4 << NTT_LOG) * NTT_TILE);
+                             (4 << NTT_LOG) * (NTT_TILE + 2));
         attr = true;
     }
     for (unsigned c0 = 0; c0 < W && !c->err; c0 += slice_cols) {
@@ -1844,7 +1983,7 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
             break;
         }
         unsigned threads = EMIT_THREADS;
-        lde_emit_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * NTT_TILE, c->s>>>(
+        lde_emit_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * (NTT_TILE + 2), c->s>>>(
             tmp, cw, out, W, c0, log_h, k, itw, gp, sp, gp, added_bits, inv_h, col_groups, tl);
         step("fused pass");
         // Waiting for each slice keeps runs steady: queued back to back, about half the processes ran this phase at
@@ -1861,13 +2000,48 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
     dfree(c, tl);
     dsync(c);
     double p1 = prof ? now_s() : 0;
-    // the other forward passes, over every block
-    if (!c->err && log_h > k) dif_passes(c, out, big, W, gp, log_h - 1 - k, log_h - k);
+    // the other forward passes, over every block; when that is one pass of NTT_LOG stages it also makes the leaves
+    static const int fuse = getenv("P3GPU_NO_FUSED_LEAF") == 0;
+    if (!c->err && fuse && log_h - k == NTT_LOG && W % FL_C == 0) {
+        u32* lv = (u32*)dalloc(c, big * TD * 4);
+        static bool fattr = false;
+        if (!fattr) {
+            cudaFuncSetAttribute(last_pass_leaf_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (4 << NTT_LOG) * (FL_S + 1));
+            cudaFuncSetAttribute(last_pass_leaf_pf_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (4 << NTT_LOG) * (FL_C + 1));
+            fattr = true;
+        }
+        static const int pf = getenv("P3GPU_FL_NOPF") == 0;
+        if (!c->err && pf) {
+            last_pass_leaf_pf_kernel<<<(unsigned)(big >> NTT_LOG), FL_THREADS, (size_t)(4 << NTT_LOG) * (FL_C + 1),
+                                       c->s>>>(out, gp, ilog2(big), W, lv);
+        } else if (!c->err) {
+            last_pass_leaf_kernel<<<(unsigned)(big >> NTT_LOG), FL_THREADS, (size_t)(4 << NTT_LOG) * (FL_S + 1), c->s>>>(
+                out, gp, ilog2(big), W, lv);
+        }
+        if (!c->err) {
+            cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                if (prof) fprintf(stderr, "p3gpu blake2s lde, last pass: %s\n", cudaGetErrorString(e));
+                c->err = 1;
+                dfree(c, lv);
+            } else {
+                c->leaves = lv;
+            }
+        }
+    } else if (!c->err && log_h > k) {
+        dif_passes(c, out, big, W, gp, log_h - 1 - k, log_h - k);
+    }
     dsync(c);
     if (prof)
         fprintf(stderr, "p3gpu blake2s lde 2^%u x %u, %u-column slices: table + inverse + first forward %.3f s, "
                         "other forward passes %.3f s\n", log_h, W, slice_cols, p1 - p0, now_s() - p1);
-    if (c->err) { dfree(c, out); return 1; }
+    if (c->err) {
+        dfree(c, out);
+        if (c->leaves) { dfree(c, c->leaves); c->leaves = 0; }
+        return 1;
+    }
     *dev_out = out;
     return 0;
 #else
