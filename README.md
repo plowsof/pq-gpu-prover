@@ -6,6 +6,20 @@ concept, whose block proofs check every transaction proof inside one STARK.
 
 No Poseidon anywhere, and no closed libraries: every kernel is here, under the MIT licence.
 
+## How a block gets proved
+
+Every transfer arrives with its own small proof, made by the wallet. A **leaf** proof checks up to 40 of them and
+proves they were all right. A **fold** proof checks up to 4 leaf proofs the same way. The block ends with one proof
+of about 5 MB that a node checks in about 30 ms, whatever the block's size. Making the proofs is what costs time and
+memory, and this repository puts that work on a GPU.
+
+![160 transfers go into 4 leaf proofs of 40, the 4 leaves into one fold, which gives one block proof](docs/block-tree.png)
+
+![Proving time of a 160-transfer block: one machine against four, CPU against GPU](docs/block-timeline.png)
+
+Measured numbers and the limits (at most 42 transfers in one leaf, 4 leaves in one fold) are under
+[Block size against proving time](#block-size-against-proving-time).
+
 ## What runs on the GPU
 
 Each step must give exactly what Plonky3's CPU code gives, word for word, so proofs do not change and a GPU prover's
