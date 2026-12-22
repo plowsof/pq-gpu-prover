@@ -252,6 +252,8 @@ pub struct TraceSource<'a> {
     pub width: usize,
     pub height: usize,
     pub table_width: usize,
+    /// No other table of the batch is as tall or taller: its rows alone are the leaves of the commitment's tree.
+    pub alone: bool,
 }
 
 /// Says whether the device keeps a trace as something smaller and reads none of it from host memory again, given the

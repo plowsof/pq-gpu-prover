@@ -1452,7 +1452,9 @@ static STOOD_IN: Mutex<Vec<(usize, (Vec<u32>, usize))>> = Mutex::new(Vec::new())
 /// is not copied for its commit, as only its inputs are read; they are taken now, under the address of the zeros
 /// committed in its place. P3GPU_COPY_TRACES set: copied as before.
 fn stand_in(t: &p3_batch_stark::gpu_hook::TraceSource<'_>, addr: usize) -> bool {
+    // (dev_commit_inner rebuilds a table only when it is alone in the leaf layer)
     if t.table_width != BLAKE2S_TABLE_WIDTH
+        || !t.alone
         || t.height < REBUILD_MIN_ROWS.load(Ordering::Relaxed)
         || CPU_ONLY.load(Ordering::Relaxed)
         || !device_allowed()

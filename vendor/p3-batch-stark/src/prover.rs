@@ -256,6 +256,8 @@ where
 
     // Build PCS inputs for every instance and commit in a single batch.
     let main_commit_inputs = info_span!("copy traces").in_scope(|| {
+        let tallest = instances.iter().map(|inst| inst.trace.height()).max().unwrap_or(0);
+        let one_tallest = instances.iter().filter(|inst| inst.trace.height() == tallest).count() == 1;
         instances
             .iter()
             .zip(ext_trace_domains.iter().cloned())
@@ -263,8 +265,9 @@ where
                 // (zeros cost nothing until written: a trace the device keeps in another form is not copied)
                 let (width, height, table_width) = (inst.trace.width, inst.trace.height(), inst.air.width());
                 let mut values = Val::<SC>::zero_vec(height * table_width);
+                let alone = one_tallest && height == tallest;
                 let source = crate::gpu_hook::words(&inst.trace.values)
-                    .map(|values| crate::gpu_hook::TraceSource { values, width, height, table_width });
+                    .map(|values| crate::gpu_hook::TraceSource { values, width, height, table_width, alone });
                 let stood_in = match (crate::gpu_hook::trace_stand_in(), &source) {
                     (Some(f), Some(s)) => f(s, values.as_ptr() as usize),
                     _ => false,
