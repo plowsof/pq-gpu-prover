@@ -130,6 +130,24 @@ pub(crate) fn quotient_rows() -> bool {
     ROWS.load(Ordering::SeqCst)
 }
 
+static SPLIT: AtomicUsize = AtomicUsize::new(0);
+
+/// A streamed quotient's rows the hook takes, the last ones; the CPU computes the others at the same time. Unset
+/// (the default): all of them.
+pub type QuotientSplit = fn(usize) -> usize;
+
+pub fn set_quotient_split(f: Option<QuotientSplit>) {
+    SPLIT.store(f.map_or(0, |f| f as usize), Ordering::SeqCst);
+}
+
+pub(crate) fn quotient_split(rows: usize) -> usize {
+    match SPLIT.load(Ordering::SeqCst) {
+        0 => rows,
+        // Only ever stored from a QuotientSplit.
+        p => (unsafe { core::mem::transmute::<usize, QuotientSplit>(p) })(rows),
+    }
+}
+
 /// Returns the quotient, `rows` extension values of D words, or None to leave it to the CPU.
 pub type QuotientHook = fn(&QuotientRequest<'_>) -> Option<Vec<u32>>;
 

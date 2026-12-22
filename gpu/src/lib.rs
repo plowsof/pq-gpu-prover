@@ -262,7 +262,16 @@ pub fn quotient_gather_seconds() -> f64 {
 /// words) stay on the CPU, or with P3GPU_QUOTIENT_ROWS=1 go through the card in pieces of rows. For the 42-transfer
 /// block on an RTX 5080 with an EPYC 7443 the pieces were slower: proved in 104 s with them, 80.5 s without (the
 /// BLAKE2s table's 132 GB on the quotient domain gathered and sent over PCIe).
+/// The rows of a streamed quotient the card takes, the CPU computing the others at the same time
+/// (P3GPU_QUOTIENT_SHARE, in percent, default 50), in multiples of 2^16 rows.
+fn quotient_split(rows: usize) -> usize {
+    let pct = std::env::var("P3GPU_QUOTIENT_SHARE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).min(100);
+    let k = rows * pct / 100;
+    if k >= rows { rows } else { k / 65536 * 65536 }
+}
+
 fn limit_quotients() {
+    p3_batch_stark::gpu_hook::set_quotient_split(Some(quotient_split));
     p3_batch_stark::gpu_hook::set_quotient_rows(std::env::var_os("P3GPU_QUOTIENT_ROWS").is_some());
     if let Some(v) = std::env::var("P3GPU_QUOTIENT_MAX_WORDS").ok().and_then(|v| v.parse::<usize>().ok()) {
         p3_batch_stark::gpu_hook::set_max_words(v);

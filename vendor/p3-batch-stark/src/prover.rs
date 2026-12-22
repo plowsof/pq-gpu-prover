@@ -1042,176 +1042,6 @@ where
 
     let periodic_cols = air.periodic_columns();
 
-    // The quotient through the hook (crate::gpu_hook), when one is set and takes it.
-    let hooked = crate::gpu_hook::hook().and_then(|h| {
-        if !periodic_cols.is_empty() {
-            return None;
-        }
-        let (base, ext) = crate::symbolic::get_symbolic_constraints::<Val<SC>, SC::Challenge, A, LG>(
-            air,
-            layout,
-            lookups,
-            lookup_gadget,
-        );
-        let base_alpha: Vec<SC::Challenge> = (0..base.len())
-            .map(|k| SC::Challenge::from_basis_coefficients_fn(|d| base_alpha_powers[d][k]))
-            .collect();
-        let prog = crate::gpu_hook::compile(
-            &base,
-            &ext,
-            &base_alpha,
-            &ext_alpha_powers,
-            public_values,
-            permutation_challenges,
-            permutation_vals,
-        )?;
-        // rows r0 .. r0 + n of a matrix, wrapping around its height
-        let gather = |m: &Mat, r0: usize, n: usize| -> Vec<Val<SC>> {
-            let (h, w) = (m.height(), m.width());
-            let mut v = Val::<SC>::zero_vec(n * w);
-            if w > 0 {
-                v.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
-                    row.copy_from_slice(&m.row_slice((r0 + j) % h).unwrap());
-                });
-            }
-            v
-        };
-        let perm_w = opt_permutation_on_quotient_domain.map_or(0, |m| m.width());
-        let width = trace_on_quotient_domain.width() + preprocessed_on_quotient_domain.map_or(0, |m| m.width()) + perm_w;
-        // Traces bigger than the hook takes go in pieces of rows, each with the next rows of its last rows after
-        // it: the constraints read only a row and its next row.
-        let max = crate::gpu_hook::max_words();
-        let mut chunk = quotient_size;
-        while chunk > 1 && (chunk + if chunk < quotient_size { next_step } else { 0 }) * width.max(1) > max {
-            chunk /= 2;
-        }
-        if chunk < quotient_size && !crate::gpu_hook::quotient_rows() {
-            return None;
-        }
-        let w = |v: &[Val<SC>]| crate::gpu_hook::words(v).map(|x| x.to_vec());
-        let ext_consts = crate::gpu_hook::ext_words::<Val<SC>, SC::Challenge>(&prog.ext_consts);
-        let base_consts = w(&prog.base_consts)?;
-        let sel_words = [
-            crate::gpu_hook::words(&sels.is_first_row)?,
-            crate::gpu_hook::words(&sels.is_last_row)?,
-            crate::gpu_hook::words(&sels.is_transition)?,
-            crate::gpu_hook::words(&sels.inv_vanishing)?,
-        ];
-        // Too big to copy out whole: the hook takes the rows it needs from a source.
-        if chunk < quotient_size {
-            struct Src<G>(G);
-            impl<G: Fn(usize, usize, usize, &mut [u32]) + Sync> crate::gpu_hook::RowSource for Src<G> {
-                fn rows(&self, part: usize, r0: usize, n: usize, out: &mut [u32]) {
-                    (self.0)(part, r0, n, out)
-                }
-            }
-            let mats = [Some(trace_on_quotient_domain), preprocessed_on_quotient_domain, opt_permutation_on_quotient_domain];
-            let src = Src(move |part: usize, r0: usize, n: usize, out: &mut [u32]| {
-                let Some(m) = mats[part] else { return };
-                let (h, w) = (m.height(), m.width());
-                if w == 0 {
-                    return;
-                }
-                for (j, row) in out.chunks_exact_mut(w).take(n).enumerate() {
-                    let src = m.row_slice((r0 + j) % h).unwrap();
-                    // words() succeeded above for this field
-                    row.copy_from_slice(crate::gpu_hook::words(&src).unwrap());
-                }
-            });
-            let req = crate::gpu_hook::QuotientRequest {
-                field: core::any::type_name::<Val<SC>>(),
-                challenge: core::any::type_name::<SC::Challenge>(),
-                ext_degree,
-                code: &prog.code,
-                base_regs: prog.base_regs,
-                ext_regs: prog.ext_regs,
-                base_consts: &base_consts,
-                ext_consts: &ext_consts,
-                rows: quotient_size,
-                next_step,
-                data_rows: 0,
-                main: &[],
-                main_width,
-                prep: &[],
-                prep_width: preprocessed_on_quotient_domain.map_or(0, |p| p.width()),
-                perm: &[],
-                perm_width,
-                perm_height,
-                selectors: sel_words.map(|s| &s[..quotient_size]),
-                device: None,
-                stream: Some(&src),
-            };
-            let out = h(&req)?;
-            if out.len() != quotient_size * ext_degree {
-                return None;
-            }
-            let from_word = |x: u32| -> Val<SC> {
-                // words() above succeeded, so Val is one u32.
-                unsafe { core::mem::transmute_copy::<u32, Val<SC>>(&x) }
-            };
-            return Some(
-                out.chunks_exact(ext_degree)
-                    .map(|c| SC::Challenge::from_basis_coefficients_fn(|d| from_word(c[d])))
-                    .collect::<Vec<SC::Challenge>>(),
-            );
-        }
-        let mut out: Vec<u32> = Vec::with_capacity(quotient_size * ext_degree);
-        for r0 in (0..quotient_size).step_by(chunk) {
-            let whole = chunk == quotient_size;
-            let n = if whole { quotient_size } else { chunk + next_step };
-            let t_gather = crate::gpu_hook::now();
-            let main = gather(trace_on_quotient_domain, r0, n);
-            let prep = preprocessed_on_quotient_domain.map(|m| gather(m, r0, n)).unwrap_or_default();
-            let perm = match opt_permutation_on_quotient_domain {
-                Some(m) if !whole => gather(m, r0, n),
-                Some(m) => gather(m, 0, m.height()),
-                None => Vec::new(),
-            };
-            crate::gpu_hook::add_gather(t_gather);
-            let req = crate::gpu_hook::QuotientRequest {
-                field: core::any::type_name::<Val<SC>>(),
-                challenge: core::any::type_name::<SC::Challenge>(),
-                ext_degree,
-                code: &prog.code,
-                base_regs: prog.base_regs,
-                ext_regs: prog.ext_regs,
-                base_consts: &base_consts,
-                ext_consts: &ext_consts,
-                rows: chunk,
-                next_step,
-                data_rows: if whole { 0 } else { n },
-                main: crate::gpu_hook::words(&main)?,
-                main_width,
-                prep: crate::gpu_hook::words(&prep)?,
-                prep_width: preprocessed_on_quotient_domain.map_or(0, |p| p.width()),
-                perm: crate::gpu_hook::words(&perm)?,
-                perm_width,
-                perm_height: if whole { perm_height } else { n },
-                selectors: sel_words.map(|s| &s[r0..r0 + chunk]),
-                device: None,
-                stream: None,
-            };
-            let part = h(&req)?;
-            if part.len() != chunk * ext_degree {
-                return None;
-            }
-            out.extend_from_slice(&part);
-        }
-        let from_word = |x: u32| -> Val<SC> {
-            // words() above succeeded, so Val is one u32.
-            unsafe { core::mem::transmute_copy::<u32, Val<SC>>(&x) }
-        };
-        Some(
-            out.chunks_exact(ext_degree)
-                .map(|c| SC::Challenge::from_basis_coefficients_fn(|d| from_word(c[d])))
-                .collect::<Vec<SC::Challenge>>(),
-        )
-    });
-    if let Some(q) = &hooked {
-        if !crate::gpu_hook::check() {
-            return q.clone();
-        }
-    }
     let periodic_table =
         pcs.build_periodic_lde_table(&periodic_cols, trace_domain, quotient_domain);
 
@@ -1255,13 +1085,15 @@ where
         0
     };
 
-    // Pre-allocate the output buffer and obtain a disjoint-write pointer.
-    // SAFETY: Each chunk writes to `result[i_start..i_start + chunk_emit]` with
-    // `chunk_emit = min(pack_width, quotient_size - i_start)`; ranges are disjoint.
-    let mut result = SC::Challenge::zero_vec(quotient_size);
-    let result_ptr = DisjointMutPtr::new(&mut result);
+    // Added in this copy: the CPU's rows lo .. hi (multiples of the packing width) into `result`, which holds those
+    // rows, so that a device can take the rest at the same time (crate::gpu_hook::QuotientRequest::stream).
+    // SAFETY: Each chunk writes to `result[i_start - lo..][..chunk_emit]` with
+    // `chunk_emit = min(pack_width, hi - i_start)`; ranges are disjoint.
+    let cpu_rows = |lo: usize, hi: usize, result: &mut [SC::Challenge]| {
+    debug_assert_eq!(result.len(), hi - lo);
+    let result_ptr = DisjointMutPtr::new(result);
 
-    (0..quotient_size)
+    (lo..hi)
         .into_par_iter()
         .step_by(pack_width)
         .for_each_init(
@@ -1280,7 +1112,7 @@ where
                 )
             },
             |(base_buf, ext_buf, perm_buf, main_buf, prep_buf), i_start| {
-                let chunk_emit = pack_width.min(quotient_size - i_start);
+                let chunk_emit = pack_width.min(hi - i_start);
                 // Load SIMD-packed selector values for this chunk.
                 let i_range = i_start..i_start + pack_width;
                 let is_first_row =
@@ -1390,12 +1222,197 @@ where
                 // Unpack the SIMD quotient into individual extension-field values
                 // and write them directly into the pre-allocated output buffer.
                 // SAFETY: Each i_start is unique and targets a disjoint slice.
-                let out = unsafe { result_ptr.slice_mut(i_start, chunk_emit) };
+                let out = unsafe { result_ptr.slice_mut(i_start - lo, chunk_emit) };
                 for (idx_in_packing, slot) in out.iter_mut().enumerate() {
                     *slot = quotient.extract(idx_in_packing);
                 }
             },
         );
+    };
+
+    // The quotient through the hook (crate::gpu_hook), when one is set and takes it.
+    let hooked = crate::gpu_hook::hook().and_then(|h| {
+        if !periodic_cols.is_empty() {
+            return None;
+        }
+        let (base, ext) = crate::symbolic::get_symbolic_constraints::<Val<SC>, SC::Challenge, A, LG>(
+            air,
+            layout,
+            lookups,
+            lookup_gadget,
+        );
+        let base_alpha: Vec<SC::Challenge> = (0..base.len())
+            .map(|k| SC::Challenge::from_basis_coefficients_fn(|d| base_alpha_powers[d][k]))
+            .collect();
+        let prog = crate::gpu_hook::compile(
+            &base,
+            &ext,
+            &base_alpha,
+            &ext_alpha_powers,
+            public_values,
+            permutation_challenges,
+            permutation_vals,
+        )?;
+        // rows r0 .. r0 + n of a matrix, wrapping around its height
+        let gather = |m: &Mat, r0: usize, n: usize| -> Vec<Val<SC>> {
+            let (h, w) = (m.height(), m.width());
+            let mut v = Val::<SC>::zero_vec(n * w);
+            if w > 0 {
+                v.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
+                    row.copy_from_slice(&m.row_slice((r0 + j) % h).unwrap());
+                });
+            }
+            v
+        };
+        let perm_w = opt_permutation_on_quotient_domain.map_or(0, |m| m.width());
+        let width = trace_on_quotient_domain.width() + preprocessed_on_quotient_domain.map_or(0, |m| m.width()) + perm_w;
+        // Traces bigger than the hook takes go in pieces of rows, each with the next rows of its last rows after
+        // it: the constraints read only a row and its next row.
+        let max = crate::gpu_hook::max_words();
+        let mut chunk = quotient_size;
+        while chunk > 1 && (chunk + if chunk < quotient_size { next_step } else { 0 }) * width.max(1) > max {
+            chunk /= 2;
+        }
+        if chunk < quotient_size && !crate::gpu_hook::quotient_rows() {
+            return None;
+        }
+        let w = |v: &[Val<SC>]| crate::gpu_hook::words(v).map(|x| x.to_vec());
+        let ext_consts = crate::gpu_hook::ext_words::<Val<SC>, SC::Challenge>(&prog.ext_consts);
+        let base_consts = w(&prog.base_consts)?;
+        let sel_words = [
+            crate::gpu_hook::words(&sels.is_first_row)?,
+            crate::gpu_hook::words(&sels.is_last_row)?,
+            crate::gpu_hook::words(&sels.is_transition)?,
+            crate::gpu_hook::words(&sels.inv_vanishing)?,
+        ];
+        // Too big to copy out whole: the hook takes the rows it needs from a source.
+        if chunk < quotient_size {
+            struct Src<G>(G);
+            impl<G: Fn(usize, usize, usize, &mut [u32]) + Sync> crate::gpu_hook::RowSource for Src<G> {
+                fn rows(&self, part: usize, r0: usize, n: usize, out: &mut [u32]) {
+                    (self.0)(part, r0, n, out)
+                }
+            }
+            // The device takes the last `k` rows and the CPU the first ones, at the same time.
+            let k = crate::gpu_hook::quotient_split(quotient_size).min(quotient_size);
+            let first = quotient_size - k;
+            let mats = [Some(trace_on_quotient_domain), preprocessed_on_quotient_domain, opt_permutation_on_quotient_domain];
+            let src = Src(move |part: usize, r0: usize, n: usize, out: &mut [u32]| {
+                let Some(m) = mats[part] else { return };
+                let (h, w) = (m.height(), m.width());
+                if w == 0 {
+                    return;
+                }
+                for (j, row) in out.chunks_exact_mut(w).take(n).enumerate() {
+                    let src = m.row_slice((first + r0 + j) % h).unwrap();
+                    // words() succeeded above for this field
+                    row.copy_from_slice(crate::gpu_hook::words(&src).unwrap());
+                }
+            });
+            let req = crate::gpu_hook::QuotientRequest {
+                field: core::any::type_name::<Val<SC>>(),
+                challenge: core::any::type_name::<SC::Challenge>(),
+                ext_degree,
+                code: &prog.code,
+                base_regs: prog.base_regs,
+                ext_regs: prog.ext_regs,
+                base_consts: &base_consts,
+                ext_consts: &ext_consts,
+                rows: k,
+                next_step,
+                data_rows: 0,
+                main: &[],
+                main_width,
+                prep: &[],
+                prep_width: preprocessed_on_quotient_domain.map_or(0, |p| p.width()),
+                perm: &[],
+                perm_width,
+                perm_height,
+                selectors: sel_words.map(|s| &s[first..quotient_size]),
+                device: None,
+                stream: Some(&src),
+            };
+            let mut result = SC::Challenge::zero_vec(quotient_size);
+            let (cpu_part, dev_part) = result.split_at_mut(first);
+            let (out, ()) = p3_maybe_rayon::prelude::join(
+                || if k == 0 { None } else { h(&req) },
+                || if first > 0 { cpu_rows(0, first, cpu_part) },
+            );
+            let from_word = |x: u32| -> Val<SC> {
+                // words() above succeeded, so Val is one u32.
+                unsafe { core::mem::transmute_copy::<u32, Val<SC>>(&x) }
+            };
+            match out {
+                Some(out) if out.len() == k * ext_degree => {
+                    for (d, c) in dev_part.iter_mut().zip(out.chunks_exact(ext_degree)) {
+                        *d = SC::Challenge::from_basis_coefficients_fn(|j| from_word(c[j]));
+                    }
+                }
+                // The device could not: its rows on the CPU too.
+                _ if k > 0 => cpu_rows(first, quotient_size, dev_part),
+                _ => {}
+            }
+            return Some(result);
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(quotient_size * ext_degree);
+        for r0 in (0..quotient_size).step_by(chunk) {
+            let whole = chunk == quotient_size;
+            let n = if whole { quotient_size } else { chunk + next_step };
+            let t_gather = crate::gpu_hook::now();
+            let main = gather(trace_on_quotient_domain, r0, n);
+            let prep = preprocessed_on_quotient_domain.map(|m| gather(m, r0, n)).unwrap_or_default();
+            let perm = match opt_permutation_on_quotient_domain {
+                Some(m) if !whole => gather(m, r0, n),
+                Some(m) => gather(m, 0, m.height()),
+                None => Vec::new(),
+            };
+            crate::gpu_hook::add_gather(t_gather);
+            let req = crate::gpu_hook::QuotientRequest {
+                field: core::any::type_name::<Val<SC>>(),
+                challenge: core::any::type_name::<SC::Challenge>(),
+                ext_degree,
+                code: &prog.code,
+                base_regs: prog.base_regs,
+                ext_regs: prog.ext_regs,
+                base_consts: &base_consts,
+                ext_consts: &ext_consts,
+                rows: chunk,
+                next_step,
+                data_rows: if whole { 0 } else { n },
+                main: crate::gpu_hook::words(&main)?,
+                main_width,
+                prep: crate::gpu_hook::words(&prep)?,
+                prep_width: preprocessed_on_quotient_domain.map_or(0, |p| p.width()),
+                perm: crate::gpu_hook::words(&perm)?,
+                perm_width,
+                perm_height: if whole { perm_height } else { n },
+                selectors: sel_words.map(|s| &s[r0..r0 + chunk]),
+                device: None,
+                stream: None,
+            };
+            let part = h(&req)?;
+            if part.len() != chunk * ext_degree {
+                return None;
+            }
+            out.extend_from_slice(&part);
+        }
+        let from_word = |x: u32| -> Val<SC> {
+            // words() above succeeded, so Val is one u32.
+            unsafe { core::mem::transmute_copy::<u32, Val<SC>>(&x) }
+        };
+        Some(
+            out.chunks_exact(ext_degree)
+                .map(|c| SC::Challenge::from_basis_coefficients_fn(|d| from_word(c[d])))
+                .collect::<Vec<SC::Challenge>>(),
+        )
+    });
+    if let Some(q) = &hooked {
+        if !crate::gpu_hook::check() {
+            return q.clone();
+        }
+    }
+    let mut result = SC::Challenge::zero_vec(quotient_size);
+    cpu_rows(0, quotient_size, &mut result);
 
     if let Some(q) = hooked {
         assert!(q == result, "the quotient hook's result differs from the CPU's");
