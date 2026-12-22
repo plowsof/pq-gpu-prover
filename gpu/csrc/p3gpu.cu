@@ -2977,6 +2977,10 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
 #endif
     double t_lde = 0;
     u64 cols = 0;
+    // The quotient domain's rows, bit-reversed, are the first rows of the bit-reversed LDE: an LDE of just that
+    // many rows (same coset) gives them for less work and memory.
+    unsigned qadd = s->added_bits;
+    if (rows >= s->h && b2_log2(rows) - b2_log2(s->h) <= s->added_bits) qadd = b2_log2(rows) - b2_log2(s->h);
     for (u32 g = 0; g < n_groups && !c->err && hmap; g++) {
         u64 k0 = gcol_off[g], gw = gcol_off[g + 1] - k0;
         u32* m = 0;
@@ -2988,7 +2992,7 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
             h2d_direct(c, map, hmap, B2_ROWS * B2_WIDTH * sizeof(unsigned short));
 #endif
             double t1 = now_s();
-            m = b2_slice_lde(c, s, s->added_bits, 0, (unsigned)gw, map);
+            m = b2_slice_lde(c, s, qadd, 0, (unsigned)gw, map);
             dsync(c);
             t_lde += now_s() - t1;
             if (!m) break;
