@@ -1,0 +1,100 @@
+# Plan: rebuild the BLAKE2s table on the card instead of storing it
+
+Status: plan, not built. Numbers marked *measured* come from the logs named; numbers marked *estimate* are worked
+out from them and have not been run.
+
+## Why
+
+A 42-transfer leaf proves in 51.8 s with the GPU hybrid (*measured*, RTX 3090 + EPYC 7443, 22 December 2026). Its
+biggest table, the BLAKE2s compressions, is 2^23 rows x 1968 columns: 66 GB, and 132 GB once extended. The card
+holds 24 GB, so today the extension lives in host RAM. Every step that reads it moves it over PCIe again:
+
+| step | today | what moves |
+|---|---|---|
+| commit | column slices to the card, extended, hashed, written back | 66 GB in, 132 GB out |
+| quotient | rows streamed to the card (65%) and read by the CPU (35%) | most of 132 GB in |
+| openings | sums over the extension, card 85%, CPU 15% | most of 132 GB in, twice |
+| queries | 214 rows read from host memory | small |
+
+Copies already run at the PCIe limit both ways: 18 to 21.5 GB/s against 20.2 GB/s for one contiguous copy
+(*measured*, `regbench`). Registering host memory and copying straight to columns is slower (2.6 to 20 GB/s), so it
+is dropped. The only way to go faster is to move less.
+
+The table comes from 12 MB of compression inputs (491,925 compressions for 42 transfers). The card builds a 2^20-row
+table from its inputs, extends it and commits it in 0.249 s, against 6.02 s on the CPU (*measured*,
+`examples/table 20 1`, 16.6 billion extended cells a second). None of the open GPU provers handles tables bigger
+than the card. They keep each piece on the card, and Airbender, Boojum and ZisK recompute data instead of storing
+it (zksync-airbender `gpu_prover/src/prover/trace_holder.rs`, zksync-crypto-gpu `shivini/src/data_structures/cache.rs`,
+pil2-proofman `stream_commit.cuh`).
+
+## The idea
+
+Keep only the compression inputs and the Merkle tree on the card. Whenever a step needs the extended table, rebuild
+it from the inputs, a slice of columns at a time, use the slice, and drop it. Each BLAKE2s row is one compression, so
+any set of columns can be rebuilt for all rows without the others.
+
+The resident mode (`enable_resident`) already has a hook at every place the prover reads an extended table:
+
+| hook | what it gives | with a rebuilt table |
+|---|---|---|
+| `DeviceHooks::commit` | leaf digests and tree | each slice: rebuild, extend, absorb leaf hashes, drop |
+| `DeviceHooks::rows` | rows at query indices | one more pass: each slice gives its columns of those rows |
+| `DeviceHooks::siblings` | Merkle paths | from the tree kept on the card |
+| `OpenHooks::bary` | values at the opening point | per slice, column sums added up |
+| `OpenHooks::reduce` | DEEP sums, one extension value a row | per slice, added into one 2^24-row sum on the card (512 MB) |
+| `quotient_from_device` | the quotient | per group of constraints, see below |
+
+So the plan adds a new kind of handle behind these hooks: "rebuilt from inputs", next to "resident on the card".
+Plonky3's code above the hooks does not change.
+
+## The hard part: the quotient
+
+Each row's constraints read many of the 1968 columns, so the quotient cannot run one column slice at a time as it
+is. But it is a sum: alpha^k times each constraint, added up. So:
+
+1. Find the columns each constraint of the BLAKE2s AIR reads (this row and the next).
+2. Group the constraints so that each group reads at most S columns (S about 64 to 128, set by card memory), in
+   the way SP1 chunks constraints by the columns they touch.
+3. For each group, rebuild just its columns, run the existing compiled constraint program on them (columns
+   renumbered), and add its share into the quotient on the card.
+
+What this costs depends on how much the groups' columns overlap. BLAKE2s rounds are local, so the overlap should be
+small, but that has to be counted before anything is built (step 1 below).
+
+The permutation (lookup) columns of the table, 72 of them, depend on the challenges. They are 2.4 GB, 4.8 GB
+extended: they can stay stored, on the card or in host memory, as they are now.
+
+## Steps, each with a gate
+
+1. **Count, no GPU needed.** For the BLAKE2s AIR: columns per constraint, a grouping for S = 64 and 128, and the
+   overlap factor (total columns rebuilt for the quotient / 1968). *Gate:* overlap under about 3, or rethink.
+2. **One full-size rebuild pass, on a rented card.** Rebuild, extend and hash all 1968 columns of a 2^23-row table
+   in slices, from inputs, timed. *Estimate:* about 2 s (8 times the 2^20 table). *Gate:* under 5 s.
+3. **The rebuilt handle:** commit, rows, siblings, bary and reduce from inputs. Checked against Plonky3's CPU code
+   word for word at small sizes (`match_cpu`-style tests, run on the rented box).
+4. **The quotient by groups**, checked the same way (`PQT_GPU=check` on the block circuit).
+5. **Host memory.** The circuit run hands the prover the compression inputs instead of the 66 GB table (a change in
+   the Plonky3-recursion fork's BLAKE2s table). Until then the host still builds the table, but no longer stores its
+   132 GB extension.
+6. **Measure** a 42-transfer leaf and the 160-transfer block on the same box type, CPU against GPU, and update the
+   README charts.
+
+## What it could give (*estimate*)
+
+| | today (*measured*) | with rebuilding (*estimate*) |
+|---|---|---|
+| commit of the big table | about 17 s | about 2 s |
+| openings | about 11 s | about 2 to 4 s (two passes) |
+| quotient | about 12.6 s | about the same, more with overlap, less with a better constraint compiler |
+| 42-transfer leaf | 51.8 s | about 20 to 30 s |
+| host memory per leaf | about 300 GiB | under 170 GiB after step 4, much less after step 5 |
+
+Lower host memory matters as much as time: leaves would fit far cheaper machines.
+
+## Risks
+
+- The overlap in step 1 may be large, which makes the quotient expensive.
+- The card must hold the inputs, the tree, one slice, the DEEP sum and the lookup columns at once: about 4 to 8 GB at
+  S = 64, under the 16 GB of a 5080.
+- Other tables stay on today's path; they are small.
+- Proofs must stay identical to what the CPU makes: every step is checked against Plonky3's code.
