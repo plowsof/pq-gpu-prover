@@ -17,11 +17,13 @@ proof verifies like any other. `gpu/tests/match_cpu.rs` checks that for every st
 | tables bigger than the card, in column slices, their Merkle leaves absorbed on the card | `p3g_lde_cols`, `p3g_absorb` | equal to Plonky3 |
 | BLAKE2s Merkle trees, tables of several heights in one tree | `p3g_tree` | equal to Plonky3 |
 | extensions kept on the card from commit to opening | `enable_resident` | equal to Plonky3 (BLAKE2s commit) |
-| constraints (the quotient), compiled to a program run per row | `p3g_quotient` | equal to Plonky3 on the block circuit's tables (`PQT_GPU=check`); tables bigger than the card stay on the CPU |
-| openings and the FRI reduction | `p3g_bary`, `p3g_reduce` | from the Poseidon2 version, being checked |
+| constraints (the quotient), compiled to a program run per row | `p3g_quotient` | equal to Plonky3 on the block circuit's tables (`PQT_GPU=check`) |
+| quotients of tables bigger than the card: rows streamed through the card in pieces, 65% of them, while the CPU does the rest (`P3GPU_QUOTIENT_ROWS=1`, `P3GPU_QUOTIENT_SHARE`) | `quotient_streamed` | equal to Plonky3 (`PQT_GPU=check`); quotients under 2^31 words stay on the CPU |
+| openings of matrices in host memory: 85% of the rows summed on the card while the CPU sums the rest (`P3GPU_OPEN_SHARE`) | `p3g_host_dot`, `p3g_host_compress` | same proof as the CPU's, bit for bit (`gpu/examples/block_pcs`) |
+| openings and the FRI reduction of extensions kept on the card | `p3g_bary`, `p3g_reduce` | from the Poseidon2 version, being checked |
 
-Next: traces built on the card, the quotient and openings of tables bigger than the card, one block's chunks spread
-over several GPUs.
+Next: traces built on the card; a block cut into fixed-size leaves that stay on the card, folded together, and
+spread over several GPUs.
 
 ## Benchmarks
 
@@ -145,6 +147,57 @@ How the 70 s came about, the same block on the same box each time:
 | copies through two stage buffers into place, no whole-matrix page-locked buffer | 74.5 s |
 | two slots on alternate slices | 71.6 s |
 | free device memory read only for big matrices | 70.0 s |
+
+### Block size against proving time
+
+The card and the CPU now share the work: the card takes most of the rows of the quotient and of the openings
+while the CPU does the rest at the same time. Measured over block sizes on one machine type, two rentals of it on 22
+December 2026: RTX 3090 (24 GB, PCIe 4.0 x16), AMD EPYC 7443 with 23 cores, huge pages on (`GLIBC_TUNABLES=
+glibc.malloc.hugetlb=1`) for the CPU and the GPU alike ([log](bench/block-scaling-3090.txt)). Up to 42 transfers a
+block is one proof. Above that it is leaves of 40 transfers proved one after another, then folded into one proof
+by a circuit that checks them (the day-proof circuit of monero-pq-regtest). Every proof verified.
+
+```mermaid
+xychart-beta
+    title "Proving time by transfers in the block (bars: GPU hybrid, rising line: CPU, flat line: 120 s block time)"
+    x-axis "transfers in the block (not to scale)" [2, 8, 16, 24, 42, 80, 160]
+    y-axis "seconds" 0 --> 500
+    bar [2.5, 8.0, 15.6, 31.9, 48.2, 126.6, 251.6]
+    line [2.0, 9.3, 23.0, 52.5, 95.7, 235.8, 478.6]
+    line [120, 120, 120, 120, 120, 120, 120]
+```
+
+| transfers | proofs | CPU | GPU hybrid | GPU / CPU | peak memory, CPU | peak memory, GPU |
+|---|---|---|---|---|---|---|
+| 2 | 1 | 1.97 s | 2.49 s | 0.8 | 10 GiB | not read |
+| 8 | 1 | 9.29 s | 7.95 s | 1.2 | 40 GiB | not read |
+| 16 | 1 | 22.96 s | 15.63 s | 1.5 | 79 GiB | 88 GiB |
+| 24 | 1 | 52.47 s | 31.89 s | 1.6 | 146 GiB | 171 GiB |
+| 42 | 1 | 95.71 s | 48.23 s | 2.0 | 242 GiB | not read |
+| 80 | 2 leaves + fold | 191.3 + 44.5 = 235.8 s | 102.6 + 24.0 = 126.6 s | 1.9 | 238 GiB | 289 GiB |
+| 160 | 4 leaves + fold | 383.0 + 95.6 = 478.6 s | 201.7 + 49.9 = 251.6 s | 1.9 | 238 GiB | 294 GiB |
+
+Times are proving only. Building and preparing a circuit is left out: it depends only on its size, so a prover
+pays it once for each leaf size (at 42 transfers: 31 s to prepare).
+
+What it shows:
+
+- The card is worth it from about 8 transfers a proof, and gives 1.9 to 2x from 40 transfers up. On the smallest
+  blocks its fixed costs make it slower than the CPU alone.
+- One proof cannot hold more than 42 transfers: the BLAKE2s table is then 2^23 rows, extended to 2^24, KoalaBear's
+  largest evaluation domain (84 transfers in one proof stops there, on the CPU and the GPU alike). Bigger blocks are
+  leaves folded together, so memory stays at one leaf's worth, about 240 GiB on the CPU at 40 transfers a leaf,
+  whatever the block's size.
+- One fold checks at most 4 leaves of 40 transfers: it runs about 125,000 BLAKE2s compressions a leaf (499,504 for
+  4), and 5 leaves, about 625,000, would not fit a 2^23-row table (not run). Bigger blocks need a second level of
+  folds (not built yet).
+- The fold adds about a quarter to the leaves (24 s for 2 leaves and 50 s for 4 on the GPU; 44 and 96 s on the CPU).
+- With a block every 120 s, one of these machines keeps up with blocks of 42 transfers on the CPU (95.7 s) and just
+  misses 80 on the GPU (126.6 s). The leaves do not depend on each other, so several machines or cards can prove
+  them at once; that is not measured here.
+- More cores help less and less: the 8-transfer proof took 18.8 s on 6 threads, 10.7 s on 12 and 9.2 s on 23. Small
+  leaves are also cheaper per transfer on the CPU (1.2 s a transfer at 8, 2.3 s at 42) and need far less memory (40
+  GiB at 8), so many ordinary CPU machines with small leaves are an alternative to one large server with a card.
 
 ### Against other GPU libraries
 
