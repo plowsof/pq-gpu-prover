@@ -2498,13 +2498,15 @@ __device__ __forceinline__ void eacc(u32* acc, const u32* c, const u32* e, u32 w
 }
 "#;
 
-/// The quotient's group programs (quotient_groups) as CUDA C, kernel q<g> for group g, for p3g_jit_build: the
-/// interpreter's arithmetic with main laid out column by column in a chunk of rows, registers as variables.
-fn jit_source(code: &[u32], code_off: &[u64]) -> Option<String> {
+/// The quotient's group programs (quotient_groups) as CUDA C, one source a group with its kernel q0, for
+/// p3g_jit_build: the interpreter's arithmetic with main laid out column by column in a chunk of rows, registers as
+/// variables.
+fn jit_sources(code: &[u32], code_off: &[u64]) -> Option<Vec<String>> {
     use p3_batch_stark::gpu_hook::op;
     use std::fmt::Write;
-    let mut s = String::from(JIT_PRELUDE);
+    let mut all = Vec::new();
     for g in 0..code_off.len() - 1 {
+        let mut s = String::from(JIT_PRELUDE);
         let ins = &code[code_off[g] as usize * 4..code_off[g + 1] as usize * 4];
         let (mut nb, mut ne) = (0usize, 0usize);
         let mut body = String::new();
@@ -2549,7 +2551,7 @@ fn jit_source(code: &[u32], code_off: &[u64]) -> Option<String> {
         }
         let _ = writeln!(
             s,
-            "extern \"C\" __global__ void __launch_bounds__(128) q{g}(const u32* __restrict__ m, u64 mp, \
+            "extern \"C\" __global__ void __launch_bounds__(128) q0(const u32* __restrict__ m, u64 mp, \
              const u32* __restrict__ prep, u64 pw, const u32* __restrict__ perm, u64 permw, \
              const u32* __restrict__ s0, const u32* __restrict__ s1, const u32* __restrict__ s2, \
              const u32* __restrict__ s3, const u32* __restrict__ bc, const u32* __restrict__ ec, u32 w, \
@@ -2566,20 +2568,23 @@ fn jit_source(code: &[u32], code_off: &[u64]) -> Option<String> {
         }
         s.push_str(&body);
         s.push_str("u32 inv = s3[q];\nfor (int j = 0; j < 8; j++) out[q * 8 + j] = madd(out[q * 8 + j], mmul(acc[j], inv));\n}\n");
+        all.push(s);
     }
-    Some(s)
+    Some(all)
 }
 
-/// The kernels for a quotient's group programs: compiled once (P3GPU_QUOTIENT_JIT=0 turns this off) and kept, in
-/// this process and as a cubin under P3GPU_JIT_CACHE (default: a folder in the temp directory). None: use the
-/// interpreter.
+/// The kernels for a quotient's group programs: compiled once, on every core (P3GPU_QUOTIENT_JIT=0 turns this off),
+/// and kept, in this process and as cubins under P3GPU_JIT_CACHE (default: a folder in the temp directory). None: use
+/// the interpreter.
 fn jit_kernels(code: &[u32], code_off: &[u64]) -> Option<Vec<usize>> {
     static KEPT: Mutex<Option<std::collections::HashMap<u64, Vec<usize>>>> = Mutex::new(None);
     if std::env::var("P3GPU_QUOTIENT_JIT").is_ok_and(|v| v == "0") {
         return None;
     }
-    let src = jit_source(code, code_off)?;
-    let key = src.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    let srcs = jit_sources(code, code_off)?;
+    let fnv = |s: &str| s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    let keys: Vec<u64> = srcs.iter().map(|s| fnv(s)).collect();
+    let key = keys.iter().fold(0u64, |h, &k| h.rotate_left(7) ^ k);
     let mut kept = KEPT.lock().unwrap();
     let kept = kept.get_or_insert_with(Default::default);
     if let Some(k) = kept.get(&key) {
@@ -2589,27 +2594,52 @@ fn jit_kernels(code: &[u32], code_off: &[u64]) -> Option<Vec<usize>> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("pq-gpu-prover-jit"));
     let _ = std::fs::create_dir_all(&dir);
-    let cache = std::ffi::CString::new(dir.join(format!("{key:016x}.cubin")).to_string_lossy().as_bytes()).ok()?;
-    let csrc = std::ffi::CString::new(src).ok()?;
-    let n = code_off.len() - 1;
-    let mut fns = vec![0usize; n];
-    let mut secs = 0.0;
     init();
-    let rc = unsafe {
-        p3g_jit_build(csrc.as_ptr(), n as u32, cache.as_ptr(), fns.as_mut_ptr() as *mut *mut core::ffi::c_void, &mut secs)
-    };
+    let n = srcs.len();
+    let fns: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+    let (failed, compiled, next) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let t = std::time::Instant::now();
+    let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).min(n);
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let g = next.fetch_add(1, Ordering::Relaxed);
+                if g >= n {
+                    break;
+                }
+                let cache = std::ffi::CString::new(dir.join(format!("{:016x}.cubin", keys[g])).to_string_lossy().as_bytes());
+                let (Ok(cache), Ok(src)) = (cache, std::ffi::CString::new(srcs[g].as_str())) else {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                let (mut f, mut secs) = (std::ptr::null_mut(), 0.0);
+                if unsafe { p3g_jit_build(src.as_ptr(), 1, cache.as_ptr(), &mut f, &mut secs) } != 0 {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    fns[g].store(f as usize, Ordering::Relaxed);
+                    if secs > 0.0 {
+                        compiled.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    let (failed, compiled) = (failed.into_inner(), compiled.into_inner());
     if std::env::var_os("P3GPU_STATS").is_some() {
-        if rc != 0 {
-            eprintln!("pq-gpu-prover: the quotient's programs did not compile; the interpreter runs them");
-        } else if secs > 0.0 {
-            eprintln!("pq-gpu-prover: compiled the quotient's {n} programs in {secs:.1} s");
+        if failed != 0 {
+            eprintln!("pq-gpu-prover: {failed} of the quotient's {n} programs did not compile; the interpreter runs them");
         } else {
-            eprintln!("pq-gpu-prover: loaded the quotient's {n} compiled programs");
+            eprintln!(
+                "pq-gpu-prover: the quotient's {n} programs: {compiled} compiled, {} loaded, in {:.1} s on {threads} threads",
+                n - compiled,
+                t.elapsed().as_secs_f64()
+            );
         }
     }
-    if rc != 0 {
+    if failed != 0 {
         return None;
     }
+    let fns: Vec<usize> = fns.into_iter().map(|f| f.into_inner()).collect();
     kept.insert(key, fns.clone());
     Some(fns)
 }
