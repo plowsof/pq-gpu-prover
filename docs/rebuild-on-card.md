@@ -1,6 +1,6 @@
 # Plan: rebuild the BLAKE2s table on the card instead of storing it
 
-Status: plan, not built. Numbers marked *measured* come from the logs named; numbers marked *estimate* are worked
+Status: steps 1 to 3 done (see Results so far). Numbers marked *measured* come from the logs named; numbers marked *estimate* are worked
 out from them and have not been run.
 
 ## Why
@@ -97,6 +97,34 @@ greedily into sets of at most 64 columns: 80 groups, 4,432 columns rebuilt in al
 Under 5 s: go. It is about twice the estimate: each slice is extended by the general NTT path (about 8 billion cells a
 second), not the fused kernels the whole-table path uses at 2^20 (16.6 billion). Every step after this one rebuilds the
 table at least once, so a faster slice extension pays several times over.
+
+**Step 3, done (22 December 2026, RTX 3090 + EPYC 7402P).** `enable_rebuild` in resident mode: a commit whose leaf
+layer is one BLAKE2s table keeps only its compression inputs, read back from the table's 16 bus columns and checked
+against it (sampled rows; every row with `P3GPU_REBUILD_CHECK=1`). Each hook then rebuilds the table a slice at a
+time: leaves, the opening sums at both points in one pass, the row sums FRI's batch reduction needs, and the query
+rows. Slices are as wide as free card memory allows (at most 128 columns), and a pass that fails is run again with
+narrower slices. `examples/rebuild_pcs` commits and opens the main and permutation tables as the block proof does
+(214 queries) and compares with Plonky3 on the CPU:
+
+| tables | proof |
+|---|---|
+| block set at 2^14 and 2^16 BLAKE2s rows, every row checked | byte for byte the CPU's (3,254,535 and 3,343,078 bytes) |
+| 2^23 x 1968 BLAKE2s, 2^23 x 72, two small | byte for byte the CPU's (2,531,957 bytes) |
+
+At 2^23 (*measured*):
+
+| | Plonky3 on the CPU (48 threads) | rebuilt on the card |
+|---|---|---|
+| commit | 80.8 s | 4.6 s (leaves pass 3.76 s) |
+| open | 33.5 s | 12.1 s: opening sums 2.69 s, row sums 3.94 s, query rows 3.47 s |
+| host memory for the table's extension | 132 GB | none |
+
+Every pass costs about one rebuild, 3.5 to 4 s, almost all of it building and extending slices. A faster slice
+extension (the fused kernels of `p3g_blake2s_lde`, made to work on one slice) is the lever for every pass at once.
+
+Before the 42-transfer leaf can use this: its other big tables (2^21 x 920 main, 2^21 x 464 and 2^23 x 72
+permutation, 2^21 x 371 and 2^23 x 42 preprocessed) need about 39 GB extended, more than the card, so they need
+handles whose extensions stay in host memory behind the same hooks; and the quotient by groups (step 4).
 
 ## What it could give (*estimate*)
 
