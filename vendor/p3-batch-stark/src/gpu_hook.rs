@@ -74,6 +74,17 @@ pub struct QuotientRequest<'a> {
     /// `perm` (left empty). Each is a bit-reversed LDE on the coset the quotient domain is a prefix of: row r
     /// of the quotient domain is row bitrev(r) of its first `rows` rows. Widths come from the device.
     pub device: Option<DeviceSources>,
+    /// Added: the traces too big to copy out whole, as a source of rows in place of `main`, `prep` and `perm`
+    /// (left empty): the hook takes the rows it needs, piece by piece, and returns the whole quotient. Set only
+    /// with set_quotient_rows.
+    pub stream: Option<&'a dyn RowSource>,
+}
+
+/// Rows of the traces on the quotient domain, for a hook that copies them out itself (QuotientRequest::stream).
+pub trait RowSource: Sync {
+    /// Rows r0 .. r0 + n of `part` (0: main, 1: preprocessed, 2: permutation), row-major, into `out`; row indices
+    /// wrap around the matrix's height.
+    fn rows(&self, part: usize, r0: usize, n: usize, out: &mut [u32]);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +128,24 @@ pub fn set_quotient_rows(on: bool) {
 
 pub(crate) fn quotient_rows() -> bool {
     ROWS.load(Ordering::SeqCst)
+}
+
+static SPLIT: AtomicUsize = AtomicUsize::new(0);
+
+/// A streamed quotient's rows the hook takes, the last ones; the CPU computes the others at the same time. Unset
+/// (the default): all of them.
+pub type QuotientSplit = fn(usize) -> usize;
+
+pub fn set_quotient_split(f: Option<QuotientSplit>) {
+    SPLIT.store(f.map_or(0, |f| f as usize), Ordering::SeqCst);
+}
+
+pub(crate) fn quotient_split(rows: usize) -> usize {
+    match SPLIT.load(Ordering::SeqCst) {
+        0 => rows,
+        // Only ever stored from a QuotientSplit.
+        p => (unsafe { core::mem::transmute::<usize, QuotientSplit>(p) })(rows),
+    }
 }
 
 /// Returns the quotient, `rows` extension values of D words, or None to leave it to the CPU.

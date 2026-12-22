@@ -115,7 +115,11 @@ struct Slot {
     u32* leaves;   // set by p3g_blake2s_lde: the leaf digests of its LDE, which the next p3g_tree takes as layer 0
     u32* pin;
     size_t pin_words;
-    double t[9];  // seconds: LDE copy in, kernels, copy out; tree copy in, kernels, copy out; quotient the same
+    u32* qpin;  // page-locked input buffer the caller fills (p3g_qpin): copies from it go straight to the device
+    size_t qpin_words;
+    double t[16];  // seconds: LDE copy in, kernels, copy out; tree copy in, kernels, copy out; quotient the same;
+                   // then column copies: gathering, waiting for a stage buffer to be free, scattering, waiting for a
+                   // piece to come back, and the LDE kernels as the device timed them
 };
 static Slot g_slot[MAX_SLOTS];
 
@@ -164,7 +168,8 @@ static void par_memcpy(char* dst, const char* src, size_t n) {
 }
 static void h2d(Slot* c, void* d, const void* h, size_t b) {
     if (!d) { c->err = 1; return; }
-    if (b < 2 * STAGE_BYTES || getenv("P3GPU_NO_STAGE")) { h2d_direct(c, d, h, b); return; }
+    bool locked = c->qpin && (const char*)h >= (const char*)c->qpin && (const char*)h + b <= (const char*)(c->qpin + c->qpin_words);
+    if (locked || b < 2 * STAGE_BYTES || getenv("P3GPU_NO_STAGE")) { h2d_direct(c, d, h, b); return; }
     for (int k = 0; k < 2; k++) {
         if (!c->stage[k]) {
             if (cudaMallocHost(&c->stage[k], STAGE_BYTES) != cudaSuccess ||
@@ -234,7 +239,9 @@ static void h2d_cols(Slot* c, u32* d, const u32* src, u64 rows, u64 pitch, u64 c
     int k = 0;
     for (u64 r0 = 0; r0 < rows && !c->err; r0 += per, k ^= 1) {
         u64 n = rows - r0 < per ? rows - r0 : per;
+        double w0 = now_s();
         if (cudaEventSynchronize(c->staged[k]) != cudaSuccess) { c->err = 1; break; }
+        double w1 = now_s();
         u32* st = (u32*)c->stage[k];
         if (cw == pitch)
             par_for(n, [=](u64 a, u64 b) { memcpy(st + a * cw, src + (r0 + a) * pitch, (b - a) * cw * 4); });
@@ -242,9 +249,23 @@ static void h2d_cols(Slot* c, u32* d, const u32* src, u64 rows, u64 pitch, u64 c
             par_for(n, [=](u64 a, u64 b) {
                 for (u64 r = a; r < b; r++) memcpy(st + r * cw, src + (r0 + r) * pitch + c0, cw * 4);
             });
+        c->t[10] += w1 - w0;
+        c->t[9] += now_s() - w1;
         if (cudaMemcpyAsync(d + r0 * cw, st, n * cw * 4, cudaMemcpyHostToDevice, c->s) != cudaSuccess) c->err = 1;
         cudaEventRecord(c->staged[k], c->s);
     }
+}
+#include <immintrin.h>
+// One row piece out of a stage buffer with streaming stores, which write whole cache lines without first reading
+// them; for pieces of a multiple of 32 bytes, 32-byte aligned (P3GPU_NT=1 picks this, to compare).
+__attribute__((target("avx2"))) static void copy_nt(u32* dst, const u32* src, u64 words) {
+    for (u64 i = 0; i < words; i += 8)
+        _mm256_stream_si256((__m256i*)(dst + i), _mm256_loadu_si256((const __m256i*)(src + i)));
+}
+static int use_nt() {
+    static int v = -1;
+    if (v < 0) v = getenv("P3GPU_NT") != 0;
+    return v;
 }
 // A device matrix of rows x cw into columns c0 .. c0 + cw of a host matrix (pitch words a row): the card copies a
 // piece into one stage buffer while host threads scatter the piece before out of the other.
@@ -271,15 +292,25 @@ static void d2h_cols(Slot* c, u32* dst, u64 pitch, u64 c0, const u32* d, u64 row
         // the other buffer was scattered in the step before
         if (i + 1 < pieces) issue(i + 1);
         int k = i & 1;
+        double w0 = now_s();
         if (cudaEventSynchronize(c->staged[k]) != cudaSuccess) { c->err = 1; break; }
+        double w1 = now_s();
         u64 r0 = i * per, n = rows - r0 < per ? rows - r0 : per;
         const u32* st = (const u32*)c->stage[k];
-        if (cw == pitch)
+        bool nt = use_nt() && cw % 8 == 0 && pitch % 8 == 0 && c0 % 8 == 0 && ((uintptr_t)dst & 31) == 0;
+        if (cw == pitch && !nt)
             par_for(n, [=](u64 a, u64 b) { memcpy(dst + (r0 + a) * pitch, st + a * cw, (b - a) * cw * 4); });
+        else if (nt)
+            par_for(n, [=](u64 a, u64 b) {
+                for (u64 r = a; r < b; r++) copy_nt(dst + (r0 + r) * pitch + c0, st + r * cw, cw);
+                _mm_sfence();
+            });
         else
             par_for(n, [=](u64 a, u64 b) {
                 for (u64 r = a; r < b; r++) memcpy(dst + (r0 + r) * pitch + c0, st + r * cw, cw * 4);
             });
+        c->t[12] += w1 - w0;
+        c->t[11] += now_s() - w1;
     }
     dsync(c);
 }
@@ -1275,11 +1306,27 @@ int p3g_lde_cols(u32 si, const u32* in, u64 h, u64 in_pitch, u64 c0, u64 w, unsi
     h2d_cols(c, d, in, h, in_pitch, c0, w);
     double t1 = now_s();
     c->t[0] += t1 - t0;
+#ifdef __CUDACC__
+    cudaEvent_t ev[2];
+    int timed = cudaEventCreate(&ev[0]) == cudaSuccess && cudaEventCreate(&ev[1]) == cudaSuccess;
+    if (timed) cudaEventRecord(ev[0], c->s);
+#endif
     u32* dbig = lde_kernels(c, d, 0, h, w, log_h, added_bits, shift, g_small, g_big, one);
+#ifdef __CUDACC__
+    if (timed) cudaEventRecord(ev[1], c->s);
+#endif
     double t2 = now_s();
     c->t[1] += t2 - t1;
     if (out && !c->err) d2h_cols(c, out, out_pitch, c0, dbig, big, w);
     dsync(c);
+#ifdef __CUDACC__
+    if (timed) {
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, ev[0], ev[1]) == cudaSuccess) c->t[13] += ms / 1e3;
+        cudaEventDestroy(ev[0]);
+        cudaEventDestroy(ev[1]);
+    }
+#endif
     if (keep && !c->err) {
         *dev_out = dbig;
     } else {
@@ -1709,6 +1756,112 @@ int p3g_bary(u32 si, const u32* m, u64 width, u64 n, u32 g, u32 omega, const u32
     return c->err;
 }
 
+// ---- opening sums over rows of matrices left in host memory (p3-fri's gpu_hook::HostOpenHooks) ----
+//
+// The PCS gives the device the last rows of a big matrix and sums the rest on the CPU at the same time; these
+// stream the rows through the card in pieces (contiguous, through the stage buffers) and return the device's share.
+
+// acc[i] += src[i], n extension values
+struct ExtAddK {
+    const u32* src;
+    u32* acc;
+    DEV void operator()(u64 t) const { acc[t] = madd(acc[t], src[t]); }
+};
+
+// s[j] = sum_i alpha[i] * m[j][i]
+struct CompressK {
+    const u32* m;
+    u64 width;
+    const u32* alpha;
+    u32* s;
+    DEV void operator()(u64 j) const {
+        const u32* row = m + j * width;
+        u32 acc[QD];
+        for (int k = 0; k < QD; k++) acc[k] = 0;
+        for (u64 i = 0; i < width; i++) {
+            u32 f = row[i];
+            for (int k = 0; k < QD; k++) acc[k] = madd(acc[k], mmul(alpha[i * QD + k], f));
+        }
+        for (int k = 0; k < QD; k++) s[j * QD + k] = acc[k];
+    }
+};
+
+static u64 host_piece_rows(u64 rows, u64 width) {
+    u64 r = ((u64)256 << 20) / (width * 4);
+    if (r < BARY_CHUNK) r = BARY_CHUNK;
+    r = r / BARY_CHUNK * BARY_CHUNK;
+    return r < rows ? r : rows;
+}
+
+// For np points: out[p][i] = sum over the rows j of a host matrix (row-major, width words) of weights[p][j] * m[j][i],
+// weights[p] being rows extension values in host memory. np * width extension values into out (host).
+int p3g_host_dot(u32 si, const u32* m, u64 rows, u64 width, const u32* const* weights, u32 np, u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    u64 pr = host_piece_rows(rows, width);
+    u64 chunks = (pr + BARY_CHUNK - 1) / BARY_CHUNK;
+    u32* dw = (u32*)dalloc(c, (u64)np * rows * QD * 4);
+    for (u32 p = 0; p < np && !c->err; p++) h2d(c, dw + (u64)p * rows * QD, weights[p], rows * QD * 4);
+    u32* dm[2] = {(u32*)dalloc(c, pr * width * 4), (u32*)dalloc(c, pr * width * 4)};
+    u32* partial = (u32*)dalloc(c, chunks * width * QD * 4);
+    u32* sums = (u32*)dalloc(c, width * QD * 4);
+    u32* acc = (u32*)dalloc(c, (u64)np * width * QD * 4);
+    dzero(c, acc, (u64)np * width * QD * 4);
+    int k = 0;
+    for (u64 r0 = 0; r0 < rows && !c->err; r0 += pr, k ^= 1) {
+        u64 n = rows - r0 < pr ? rows - r0 : pr;
+        h2d(c, dm[k], m + r0 * width, n * width * 4);
+        u64 ch = (n + BARY_CHUNK - 1) / BARY_CHUNK;
+        for (u32 p = 0; p < np && !c->err; p++) {
+            BaryPartialK pk = {dm[k], width, n, dw + ((u64)p * rows + r0) * QD, partial};
+            launch(c, pk, ch * width);
+            BarySumK sk = {partial, width, ch, sums};
+            launch(c, sk, width);
+            ExtAddK ak = {sums, acc + (u64)p * width * QD};
+            launch(c, ak, width * QD);
+        }
+    }
+    d2h(c, out, acc, (u64)np * width * QD * 4);
+    dsync(c);
+    dfree(c, dw);
+    dfree(c, dm[0]);
+    dfree(c, dm[1]);
+    dfree(c, partial);
+    dfree(c, sums);
+    dfree(c, acc);
+    c->t[14] += now_s() - t0;
+    return c->err;
+}
+
+// out[j] = sum_i alpha[i] * m[j][i] for every row j of a host matrix (row-major, width words); alpha: width extension
+// values. rows extension values into out (host).
+int p3g_host_compress(u32 si, const u32* m, u64 rows, u64 width, const u32* alpha, u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    u64 pr = host_piece_rows(rows, width);
+    u32* da = (u32*)dalloc(c, width * QD * 4);
+    h2d(c, da, alpha, width * QD * 4);
+    u32* dm[2] = {(u32*)dalloc(c, pr * width * 4), (u32*)dalloc(c, pr * width * 4)};
+    u32* ds = (u32*)dalloc(c, rows * QD * 4);
+    int k = 0;
+    for (u64 r0 = 0; r0 < rows && !c->err; r0 += pr, k ^= 1) {
+        u64 n = rows - r0 < pr ? rows - r0 : pr;
+        h2d(c, dm[k], m + r0 * width, n * width * 4);
+        CompressK ck = {dm[k], width, da, ds + r0 * QD};
+        launch(c, ck, n);
+    }
+    d2h(c, out, ds, rows * QD * 4);
+    dsync(c);
+    dfree(c, da);
+    dfree(c, dm[0]);
+    dfree(c, dm[1]);
+    dfree(c, ds);
+    c->t[15] += now_s() - t0;
+    return c->err;
+}
+
 // One term of a reduced opening (p3-fri's gpu_hook::ReduceTerm).
 struct Term {
     const u32* m;
@@ -1799,8 +1952,19 @@ int p3g_reduce(u32 si, u64 h, u32 g, u32 omega, const u32* points, u64 n_points,
     return c->err;
 }
 
+// The slot's page-locked input buffer, at least `words` long (kept for the next call), or null.
+u32* p3g_qpin(u32 si, u64 words) {
+    Slot* c = slot(si);
+    if (words > c->qpin_words) {
+        if (c->qpin) hfree_pinned(c->qpin);
+        c->qpin = (u32*)halloc_pinned(words * 4);
+        c->qpin_words = c->qpin ? words : 0;
+    }
+    return c->qpin;
+}
+
 void p3g_times(double* out) {
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 16; i++) {
         out[i] = 0;
         for (int k = 0; k < MAX_SLOTS; k++) out[i] += g_slot[k].t[i];
     }

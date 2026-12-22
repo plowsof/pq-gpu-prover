@@ -48,6 +48,9 @@ extern "C" {
         g_small: u32, g_big: u32, one: u32, out: *mut u32, out_pitch: u64, keep: i32, dev_out: *mut *mut u32,
     ) -> i32;
     fn p3g_mem_free() -> u64;
+    fn p3g_qpin(slot: u32, words: u64) -> *mut u32;
+    fn p3g_host_dot(slot: u32, m: *const u32, rows: u64, width: u64, weights: *const *const u32, np: u32, out: *mut u32) -> i32;
+    fn p3g_host_compress(slot: u32, m: *const u32, rows: u64, width: u64, alpha: *const u32, out: *mut u32) -> i32;
     fn p3g_give_leaves(slot: u32, leaves: *mut u32);
     fn p3g_absorb(slot: u32, m: *const u32, rows: u64, cw: u64, c0: u64, w: u64, st: *mut u32) -> i32;
     fn p3g_lde(
@@ -231,6 +234,7 @@ fn init() {
     INIT.call_once(|| {
         assert_eq!(unsafe { p3g_init() }, 0, "pq-gpu-prover: could not set up the GPU");
         p3_batch_stark::gpu_hook::set_clock(Some(clock_us));
+        clock_us();
         let n = std::env::var("P3GPU_SLOTS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4);
         let n = n.clamp(1, unsafe { p3g_max_slots() });
         *SLOTS.free.lock().unwrap() = (0..n).rev().collect();
@@ -244,6 +248,11 @@ fn clock_us() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
 
+/// Seconds since the hooks were first enabled: the clock of the P3GPU_STATS lines' "ended at".
+pub fn clock_seconds() -> f64 {
+    clock_us() as f64 / 1e6
+}
+
 /// Seconds p3-batch-stark spent gathering the traces for the quotient hook (summed over threads).
 pub fn quotient_gather_seconds() -> f64 {
     p3_batch_stark::gpu_hook::gather_seconds()
@@ -253,7 +262,16 @@ pub fn quotient_gather_seconds() -> f64 {
 /// words) stay on the CPU, or with P3GPU_QUOTIENT_ROWS=1 go through the card in pieces of rows. For the 42-transfer
 /// block on an RTX 5080 with an EPYC 7443 the pieces were slower: proved in 104 s with them, 80.5 s without (the
 /// BLAKE2s table's 132 GB on the quotient domain gathered and sent over PCIe).
+/// The rows of a streamed quotient the card takes, the CPU computing the others at the same time
+/// (P3GPU_QUOTIENT_SHARE, in percent, default 65), in multiples of 2^16 rows.
+fn quotient_split(rows: usize) -> usize {
+    let pct = std::env::var("P3GPU_QUOTIENT_SHARE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(65).min(100);
+    let k = rows * pct / 100;
+    if k >= rows { rows } else { k / 65536 * 65536 }
+}
+
 fn limit_quotients() {
+    p3_batch_stark::gpu_hook::set_quotient_split(Some(quotient_split));
     p3_batch_stark::gpu_hook::set_quotient_rows(std::env::var_os("P3GPU_QUOTIENT_ROWS").is_some());
     if let Some(v) = std::env::var("P3GPU_QUOTIENT_MAX_WORDS").ok().and_then(|v| v.parse::<usize>().ok()) {
         p3_batch_stark::gpu_hook::set_max_words(v);
@@ -269,8 +287,12 @@ pub fn enable() {
     init();
     limit_quotients();
     set_lde_hook(Some(lde_hook));
+    p3_dft::gpu_hook::set_release_hook(Some(release_later));
     set_tree_hook(Some(tree_hook));
     set_quotient_hook(Some(quotient_hook));
+    if std::env::var("P3GPU_OPEN_SHARE").map_or(true, |v| v != "0") {
+        p3_fri::gpu_hook::set_host_open_hooks(Some(&HOST_OPEN_HOOKS));
+    }
 }
 
 /// Back to Plonky3's CPU code.
@@ -278,9 +300,11 @@ pub fn disable() {
     RESIDENT_ON.store(false, Ordering::SeqCst);
     p3_merkle_tree::device::set_device_hooks(None);
     p3_fri::gpu_hook::set_open_hooks(None);
+    p3_fri::gpu_hook::set_host_open_hooks(None);
     p3_fri::gpu_hook::set_release_hook(None);
     p3_batch_stark::gpu_hook::set_commit_quotient_evals(false);
     set_lde_hook(None);
+    p3_dft::gpu_hook::set_release_hook(None);
     set_tree_hook(None);
     set_quotient_hook(None);
 }
@@ -303,9 +327,11 @@ pub fn quotients_checked() -> usize {
     p3_batch_stark::gpu_hook::checked()
 }
 
-/// Seconds in the C code, summed over slots: LDE copy in, kernels, copy out; tree the same; quotient the same.
-pub fn c_times() -> [f64; 9] {
-    let mut t = [0f64; 9];
+/// Seconds in the C code, summed over slots: LDE copy in, kernels, copy out; tree the same; quotient the same; then
+/// for column copies: gathering, waiting for a free stage buffer, scattering, waiting for a piece to come back, and
+/// the LDE kernels as the device timed them.
+pub fn c_times() -> [f64; 16] {
+    let mut t = [0f64; 16];
     unsafe { p3g_times(t.as_mut_ptr()) };
     t
 }
@@ -379,7 +405,7 @@ fn lde_hook(req: &LdeRequest<'_>) -> Option<Vec<u32>> {
     }
     cache_put(g.0, &out, dev);
     if std::env::var_os("P3GPU_STATS").is_some() && t0.elapsed().as_secs_f64() > 0.2 {
-        eprintln!("LDE 2^{} x {} on the card: {:.2} s", h.trailing_zeros(), req.width, t0.elapsed().as_secs_f64());
+        eprintln!("LDE 2^{} x {} on the card: {:.2} s (ended at {:.2})", h.trailing_zeros(), req.width, t0.elapsed().as_secs_f64(), clock_us() as f64 / 1e6);
     }
     add(&T_LDE, t0);
     LDE_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -482,11 +508,12 @@ fn lde_sliced(req: &LdeRequest<'_>, h: usize, forced: Option<usize>) -> Option<V
     drop(gs);
     if std::env::var_os("P3GPU_STATS").is_some() {
         eprintln!(
-            "sliced LDE 2^{} x {w} -> 2^{} rows, slices of {cw} on {} slots: {:.2} s",
+            "sliced LDE 2^{} x {w} -> 2^{} rows, slices of {cw} on {} slots: {:.2} s (ended at {:.2})",
             h.trailing_zeros(),
             big.trailing_zeros(),
             slots.len(),
-            t0.elapsed().as_secs_f64()
+            t0.elapsed().as_secs_f64(),
+            clock_us() as f64 / 1e6
         );
     }
     add(&T_LDE, t0);
@@ -544,8 +571,35 @@ fn slices(req: &LdeRequest<'_>, h: usize, cw: usize, slots: &[u32], st: *mut u32
     if done == ranges.len() { Ok(()) } else { Err(()) }
 }
 
-/// Ask for transparent huge pages on a big fresh buffer: 512 times fewer first-touch faults as it is filled.
+static T_FAULT: AtomicUsize = AtomicUsize::new(0);
+
+/// Seconds spent touching fresh output buffers in advance (P3GPU_PREFAULT=1), summed.
+pub fn prefault_seconds() -> f64 {
+    T_FAULT.load(Ordering::Relaxed) as f64 / 1e6
+}
+
+/// Ask for transparent huge pages on a big fresh buffer: 512 times fewer first-touch faults as it is filled. With
+/// P3GPU_PREFAULT=1 its pages are also touched now, on many threads, to time that apart from the copies.
 fn huge_pages(v: &mut [u32]) {
+    huge_pages_only(v);
+    if std::env::var_os("P3GPU_PREFAULT").is_some() && v.len() > 1 << 24 {
+        let t = std::time::Instant::now();
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(32);
+        let per = v.len().div_ceil(threads).next_multiple_of(1024);
+        std::thread::scope(|sc| {
+            for c in v.chunks_mut(per) {
+                sc.spawn(move || {
+                    for i in (0..c.len()).step_by(1024) {
+                        c[i] = 0;
+                    }
+                });
+            }
+        });
+        add(&T_FAULT, t);
+    }
+}
+
+fn huge_pages_only(v: &mut [u32]) {
     #[cfg(target_os = "linux")]
     {
         extern "C" {
@@ -735,6 +789,12 @@ fn tree_hook(t: &HookTypes, layers: &[HookLayer<'_>]) -> Option<Vec<Vec<u32>>> {
     }
     add(&T_TREE, t0);
     TREE_CALLS.fetch_add(1, Ordering::SeqCst);
+    if std::env::var_os("P3GPU_STATS").is_some() && t1.elapsed().as_secs_f64() > 0.2 {
+        eprintln!(
+            "tree over {} layers, {leaf_words} leaf words: {:.2} s, rows gathered in {:.2} s (ended at {:.2})",
+            layers.len(), t1.elapsed().as_secs_f64(), (t0 - t1).as_secs_f64(), clock_us() as f64 / 1e6
+        );
+    }
     let mut res = Vec::with_capacity(layers.len());
     let mut off = 0usize;
     for &p in &padded {
@@ -743,6 +803,11 @@ fn tree_hook(t: &HookTypes, layers: &[HookLayer<'_>]) -> Option<Vec<Vec<u32>>> {
         off += n;
     }
     Some(res)
+}
+
+/// Quotients over fewer words stay on the CPU (P3GPU_QUOTIENT_MIN_WORDS, default 2^31).
+fn quotient_min_words() -> usize {
+    std::env::var("P3GPU_QUOTIENT_MIN_WORDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 31)
 }
 
 fn quotient_hook(req: &QuotientRequest<'_>) -> Option<Vec<u32>> {
@@ -768,14 +833,19 @@ fn quotient_hook(req: &QuotientRequest<'_>) -> Option<Vec<u32>> {
         || req.base_regs > nb
         || req.ext_regs > ne
         || req.rows * req.main_width.max(1) < MIN_WORDS.load(Ordering::SeqCst)
+        || req.rows * req.main_width.max(1) < quotient_min_words()
     {
         return None;
     }
     if std::env::var_os("P3GPU_STATS").is_some() {
         eprintln!(
-            "quotient: {} rows, {} instructions, {} base and {} extension registers, main width {}, perm width {}",
-            req.rows, req.code.len() / 4, req.base_regs, req.ext_regs, req.main_width, req.perm_width
+            "quotient: {} rows, {} instructions, {} base and {} extension registers, main width {}, perm width {}{}",
+            req.rows, req.code.len() / 4, req.base_regs, req.ext_regs, req.main_width, req.perm_width,
+            if req.stream.is_some() { ", streamed" } else { "" }
         );
+    }
+    if let Some(src) = req.stream {
+        return quotient_streamed(req, src);
     }
     let t0 = std::time::Instant::now();
     let g = SlotGuard::take();
@@ -802,6 +872,179 @@ fn quotient_hook(req: &QuotientRequest<'_>) -> Option<Vec<u32>> {
     Q_CALLS.fetch_add(1, Ordering::SeqCst);
     Some(out)
 }
+
+/// A quotient whose traces are too big to copy out whole: pieces of rows, each followed by the next rows of its
+/// last rows, go through the card. Two slots take alternate pieces; for each, host threads copy the rows from the
+/// source straight into the slot's page-locked buffer, so its copy to the card needs no staging, while the other
+/// slot's piece is on the card.
+fn quotient_streamed(req: &QuotientRequest<'_>, src: &dyn p3_batch_stark::gpu_hook::RowSource) -> Option<Vec<u32>> {
+    let d = req.ext_degree;
+    let (mw, pw, qw) = (req.main_width, req.prep_width, req.perm_width);
+    let width = (mw + pw + qw).max(1);
+    let next = req.next_step;
+    let bytes = std::env::var("P3GPU_QUOTIENT_PIECE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512) << 20;
+    let mut chunk = req.rows;
+    while chunk > 1024 && (chunk + next) * width * 4 > bytes {
+        chunk /= 2;
+    }
+    if req.rows % chunk != 0 {
+        return None;
+    }
+    let n = chunk + next;
+    let pieces = req.rows / chunk;
+    let t0 = std::time::Instant::now();
+    let gs = SlotGuard::take_two();
+    add(&T_WAIT, t0);
+    let t0 = std::time::Instant::now();
+    let mut out = vec![0u32; req.rows * d];
+    let next_piece = AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let (t_gather, t_card) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let out_addr = out.as_mut_ptr() as usize;
+    let threads = std::thread::available_parallelism().map_or(8, |v| v.get()).clamp(2, 32) / 2;
+    std::thread::scope(|sc| {
+        for g in &gs {
+            let slot = g.0;
+            let (next_piece, failed, t_gather, t_card) = (&next_piece, &failed, &t_gather, &t_card);
+            sc.spawn(move || {
+                let buf = unsafe { p3g_qpin(slot, (n * width) as u64) };
+                if buf.is_null() {
+                    failed.store(true, Ordering::SeqCst);
+                    return;
+                }
+                loop {
+                    let i = next_piece.fetch_add(1, Ordering::SeqCst);
+                    if i >= pieces || failed.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let r0 = i * chunk;
+                    let tg = std::time::Instant::now();
+                    // main, then prep, then perm, each n rows, one after another in the page-locked buffer
+                    let all = unsafe { std::slice::from_raw_parts_mut(buf, n * width) };
+                    let (main, rest) = all.split_at_mut(n * mw);
+                    let (prep, rest) = rest.split_at_mut(n * pw);
+                    let perm = &mut rest[..n * qw];
+                    std::thread::scope(|ts| {
+                        for (part, w, dst) in [(0usize, mw, main), (1, pw, prep), (2, qw, perm)] {
+                            if w == 0 {
+                                continue;
+                            }
+                            let per = n.div_ceil(threads).max(64);
+                            for (k, piece) in dst.chunks_mut(per * w).enumerate() {
+                                let rows = piece.len() / w;
+                                ts.spawn(move || src.rows(part, r0 + k * per, rows, piece));
+                            }
+                        }
+                    });
+                    t_gather.fetch_add(tg.elapsed().as_micros() as usize, Ordering::Relaxed);
+                    let tc = std::time::Instant::now();
+                    let sel: [*const u32; 4] = req.selectors.map(|s| s[r0..].as_ptr());
+                    let (mp, pp, qp) = (buf as *const u32, unsafe { buf.add(n * mw) } as *const u32, unsafe { buf.add(n * (mw + pw)) } as *const u32);
+                    let rc = unsafe {
+                        p3g_quotient(
+                            slot, req.code.as_ptr(), (req.code.len() / 4) as u64, req.base_consts.as_ptr(),
+                            req.base_consts.len() as u64, req.ext_consts.as_ptr(), (req.ext_consts.len() / d) as u64,
+                            chunk as u64, next as u64, n as u64, mp, mw as u64, pp, pw as u64, qp, qw as u64,
+                            n.max(1) as u64, sel.as_ptr(), word(F::from_u32(3)), (out_addr as *mut u32).add(r0 * d),
+                        )
+                    };
+                    t_card.fetch_add(tc.elapsed().as_micros() as usize, Ordering::Relaxed);
+                    if rc != 0 {
+                        failed.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    drop(gs);
+    if failed.load(Ordering::SeqCst) {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if std::env::var_os("P3GPU_STATS").is_some() {
+        eprintln!(
+            "streamed quotient 2^{} rows x {width} words, {pieces} pieces of 2^{} rows on 2 slots: {:.2} s (busy: copying rows {:.2}, card {:.2})",
+            req.rows.trailing_zeros(), chunk.trailing_zeros(), t0.elapsed().as_secs_f64(),
+            t_gather.load(Ordering::Relaxed) as f64 / 1e6, t_card.load(Ordering::Relaxed) as f64 / 1e6
+        );
+    }
+    add(&T_Q, t0);
+    Q_CALLS.fetch_add(1, Ordering::SeqCst);
+    Some(out)
+}
+
+// ---- the opening's sums over big matrices in host memory: a share of the rows on the card (vendor p3-fri) ----
+
+static OPEN_ROWS: AtomicUsize = AtomicUsize::new(0);
+static T_OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Rows of opening sums done on the card, and the seconds it took (summed over calls).
+pub fn open_share() -> (usize, f64) {
+    (OPEN_ROWS.load(Ordering::Relaxed), T_OPEN.load(Ordering::Relaxed) as f64 / 1e6)
+}
+
+/// The card takes this share of the rows of matrices of at least 2^28 words (P3GPU_OPEN_MIN_WORDS; P3GPU_OPEN_SHARE,
+/// in percent, default 85): it streams them over PCIe while the CPU sums the rest from memory.
+fn open_split(rows: usize, width: usize) -> usize {
+    let min = std::env::var("P3GPU_OPEN_MIN_WORDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 28);
+    if CPU_ONLY.load(Ordering::Relaxed) || rows * width < min {
+        return 0;
+    }
+    let pct = std::env::var("P3GPU_OPEN_SHARE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(85).min(100);
+    (rows * pct / 100) / 1024 * 1024
+}
+
+fn open_dot(m: &[u32], width: usize, weights: &[&[u32]]) -> Option<Vec<u32>> {
+    let rows = m.len() / width;
+    if weights.iter().any(|w| w.len() != rows * 8) {
+        return None;
+    }
+    let g = SlotGuard::take();
+    let t0 = std::time::Instant::now();
+    let mut out = vec![0u32; weights.len() * width * 8];
+    let ptrs: Vec<*const u32> = weights.iter().map(|w| w.as_ptr()).collect();
+    let rc = unsafe { p3g_host_dot(g.0, m.as_ptr(), rows as u64, width as u64, ptrs.as_ptr(), ptrs.len() as u32, out.as_mut_ptr()) };
+    drop(g);
+    if rc != 0 {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    open_note("dot", rows, width, t0);
+    Some(out)
+}
+
+fn open_compress(m: &[u32], width: usize, alpha: &[u32]) -> Option<Vec<u32>> {
+    let rows = m.len() / width;
+    if alpha.len() != width * 8 {
+        return None;
+    }
+    let g = SlotGuard::take();
+    let t0 = std::time::Instant::now();
+    let mut out = vec![0u32; rows * 8];
+    let rc = unsafe { p3g_host_compress(g.0, m.as_ptr(), rows as u64, width as u64, alpha.as_ptr(), out.as_mut_ptr()) };
+    drop(g);
+    if rc != 0 {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    open_note("compress", rows, width, t0);
+    Some(out)
+}
+
+fn open_note(what: &str, rows: usize, width: usize, t0: std::time::Instant) {
+    OPEN_ROWS.fetch_add(rows, Ordering::Relaxed);
+    add(&T_OPEN, t0);
+    if std::env::var_os("P3GPU_STATS").is_some() {
+        eprintln!(
+            "opening {what}: {rows} rows x {width} on the card: {:.2} s (ended at {:.2})",
+            t0.elapsed().as_secs_f64(), clock_us() as f64 / 1e6
+        );
+    }
+}
+
+static HOST_OPEN_HOOKS: p3_fri::gpu_hook::HostOpenHooks =
+    p3_fri::gpu_hook::HostOpenHooks { split: open_split, dot: open_dot, compress: open_compress };
 
 // ---- matrices kept on the device: LDEs committed there, opened there (vendor p3-merkle-tree, p3-fri) ----
 

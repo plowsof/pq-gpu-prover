@@ -110,6 +110,9 @@ impl<F: TwoAdicField + Ord> TwoAdicSubgroupDft<F> for Radix2DitParallel<F> {
     // pq-zk: let a registered hook (gpu_hook.rs) do the whole LDE; else the code below, unchanged.
     fn coset_lde_batch(&self, mat: RowMajorMatrix<F>, added_bits: usize, shift: F) -> Self::Evaluations {
         if let Some(out) = crate::gpu_hook::try_lde(&mat, added_bits, shift) {
+            if let Some(release) = crate::gpu_hook::release() {
+                release(alloc::boxed::Box::new(mat));
+            }
             return BitReversalPerm::new_view(out);
         }
         self.coset_lde_batch_with_transform(mat, added_bits, shift, |_, _| {})

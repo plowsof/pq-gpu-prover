@@ -29,6 +29,25 @@ pub struct LdeRequest<'a> {
 /// Returns `None` to leave the work to the CPU code.
 pub type LdeHook = fn(&LdeRequest<'_>) -> Option<Vec<u32>>;
 
+/// Frees an LDE's input once the hook is done with it: freeing gigabytes takes the operating system about 0.5 s
+/// for 8 GB, which a hook can move off the prover's path, onto another thread. Without one it is dropped here.
+pub type Release = fn(alloc::boxed::Box<dyn core::any::Any + Send>);
+
+static RELEASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Set the release hook, or remove it with `None`.
+pub fn set_release_hook(hook: Option<Release>) {
+    RELEASE.store(hook.map_or(0, |f| f as usize), Ordering::SeqCst);
+}
+
+pub(crate) fn release() -> Option<Release> {
+    match RELEASE.load(Ordering::SeqCst) {
+        0 => None,
+        // Only ever stored from a Release.
+        p => Some(unsafe { core::mem::transmute::<usize, Release>(p) }),
+    }
+}
+
 static HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Set the hook, or remove it with `None`.

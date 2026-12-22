@@ -69,6 +69,30 @@ pub(crate) fn to_digest<W, const D: usize>(words: &[u32]) -> [W; D] {
     }
 }
 
+/// Every digest of a layer from its words ([`digest_words`] must be `Some`), on several threads: the same as
+/// [`to_digest`] on each.
+pub(crate) fn to_digests<W: Copy + Send + Sync + Default, const D: usize>(words: &[u32]) -> alloc::vec::Vec<[W; D]> {
+    use p3_maybe_rayon::prelude::*;
+    let dw = digest_words::<W, D>().expect("digest words");
+    let n = words.len() / dw;
+    let mut out = alloc::vec![[W::default(); D]; n];
+    out.par_chunks_mut(1 << 14).enumerate().for_each(|(k, part)| {
+        let src = &words[k * (1 << 14) * dw..];
+        if cfg!(target_endian = "little") {
+            // A digest of D words of 1 or 4 bytes is its words' bytes in order, little-endian: the same bytes.
+            let bytes = part.len() * D * core::mem::size_of::<W>();
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), part.as_mut_ptr().cast::<u8>(), bytes);
+            }
+        } else {
+            for (d, c) in part.iter_mut().zip(src.chunks_exact(dw)) {
+                *d = to_digest::<W, D>(c);
+            }
+        }
+    });
+    out
+}
+
 pub(crate) fn hook() -> Option<TreeHook> {
     let raw = HOOK.load(Ordering::SeqCst);
     (raw != 0).then(|| unsafe { core::mem::transmute::<usize, TreeHook>(raw) })
