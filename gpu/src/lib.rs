@@ -1,0 +1,989 @@
+//! KoalaBear coset LDEs, BLAKE2s Merkle trees, the quotient and the openings on a GPU, for Plonky3 provers.
+//!
+//! [`enable`] sets the hooks in this repository's copies of Plonky3's crates (vendor/), so
+//! `Radix2DitParallel::coset_lde_batch`, Merkle commits with BLAKE2s and the rest run in csrc/p3gpu.cu. Every
+//! result must equal the CPU code's, word for word: the proofs do not change. Other fields, hashes and
+//! small inputs stay on the CPU. Without the `cuda` feature the same kernels run on the CPU, slowly,
+//! which is how the tests check them on a machine without a GPU.
+
+use std::any::type_name;
+use std::mem::transmute_copy;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, Once};
+
+use p3_batch_stark::gpu_hook::{set_quotient_hook, QuotientRequest};
+use p3_dft::gpu_hook::{set_lde_hook, LdeRequest};
+use p3_field::PrimeCharacteristicRing;
+use p3_koala_bear::KoalaBear;
+use p3_merkle_tree::gpu_hook::{set_tree_hook, HookLayer, HookTypes};
+use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
+use pq_blake2s_hash::Blake2sHash;
+use rayon::prelude::*;
+
+type F = KoalaBear;
+/// The hasher and compressor the tree hooks accept: BLAKE2s-256 over the rows' bytes and over two digests.
+pub type TreeHash = SerializingHasher<Blake2sHash>;
+pub type TreeCompress = CompressionFunctionFromHasher<Blake2sHash, 2, 32>;
+/// Words in a digest as the kernels hold it: 32 bytes.
+const TD: usize = 8;
+
+/// A piece of a layer's matrices on the device: `width` words a row (csrc/p3gpu.cu, PartRef).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PartRef {
+    ptr: *const u32,
+    width: u64,
+}
+
+extern "C" {
+    fn p3g_init() -> i32;
+    fn p3g_is_gpu() -> i32;
+    fn p3g_times(out: *mut f64);
+    fn p3g_max_slots() -> u32;
+    fn p3g_upload(slot: u32, host: *const u32, words: u64) -> *mut u32;
+    fn p3g_free(slot: u32, dev: *mut u32);
+    fn p3g_lde(
+        slot: u32,
+        input: *const u32, h: u64, w: u64, added_bits: u32, shift: u32, g_small: u32, g_big: u32, one: u32,
+        out: *mut *const u32, keep: i32, dev_out: *mut *mut u32,
+    ) -> i32;
+    fn p3g_quotient_limits(base_regs: *mut u32, ext_regs: *mut u32) -> u32;
+    fn p3g_quotient(
+        slot: u32, code: *const u32, n_ins: u64, bconst: *const u32, n_bconst: u64, econst: *const u32,
+        n_econst: u64, rows: u64, next: u64, main: *const u32, mw: u64, prep: *const u32, pw: u64,
+        perm: *const u32, permw: u64, permh: u64, sel: *const *const u32, w: u32, out: *mut u32,
+    ) -> i32;
+    fn p3g_tree(
+        slot: u32,
+        parts: *const PartRef, first: *const u32, count: *const u32, computed: *const u64, padded: *const u64,
+        inj_height: *const u64, n_layers: u32, out: *mut *const u32, keep: i32, top: u64,
+        dev_layers: *mut *mut u32,
+    ) -> i32;
+    fn p3g_quotient_dev(
+        slot: u32, code: *const u32, n_ins: u64, bconst: *const u32, n_bconst: u64, econst: *const u32,
+        n_econst: u64, rows: u64, next: u64, main: *const u32, mw: u64, prep: *const u32, pw: u64,
+        perm: *const u32, permw: u64, sel: *const *const u32, w: u32, out: *mut u32,
+    ) -> i32;
+    fn p3g_gather(slot: u32, addrs: *const u64, lens: *const u64, n: u64, out: *mut *const u32) -> i32;
+    fn p3g_download(slot: u32, dev: *const u32, words: u64, out: *mut *const u32) -> i32;
+    fn p3g_bary(
+        slot: u32, m: *const u32, width: u64, n: u64, g: u32, omega: u32, z: *const u32, frob: *const u32, w: u32,
+        one: u32, out: *mut u32,
+    ) -> i32;
+    fn p3g_reduce(
+        slot: u32, h: u64, g: u32, omega: u32, points: *const u32, n_points: u64, alpha_pows: *const u32,
+        n_alpha: u64, terms: *const Term, n_terms: u64, frob: *const u32, w: u32, one: u32, out: *mut *const u32,
+    ) -> i32;
+}
+
+/// One term of a reduced opening (csrc/p3gpu.cu, Term).
+#[repr(C)]
+struct Term {
+    m: *const u32,
+    width: u64,
+    point: u64,
+    coeff: [u32; 8],
+    y: [u32; 8],
+}
+
+/// LDE outputs left on the device for the Merkle tree that commits them next. A host buffer is recognised by
+/// its address, its length and eight of its words, so a reused address with other contents is not mistaken
+/// for it. A tree frees what it uses; the oldest go first past the budget.
+struct Cached {
+    host: usize,
+    words: usize,
+    sample: [u32; 8],
+    dev: usize,
+}
+
+fn sample(words: &[u32]) -> [u32; 8] {
+    core::array::from_fn(|i| words[i * (words.len() - 1) / 7])
+}
+
+static CACHE: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
+/// Device memory the cache may hold, in words (default 3 GiB of 32-bit words: 12 GiB).
+static CACHE_WORDS: AtomicUsize = AtomicUsize::new(3 << 30);
+static CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
+
+fn cache_put(slot: u32, host: &[u32], dev: *mut u32) {
+    let mut c = CACHE.lock().unwrap();
+    c.push(Cached { host: host.as_ptr() as usize, words: host.len(), sample: sample(host), dev: dev as usize });
+    let budget = CACHE_WORDS.load(Ordering::Relaxed);
+    while c.iter().map(|e| e.words).sum::<usize>() > budget {
+        let old = c.remove(0);
+        unsafe { p3g_free(slot, old.dev as *mut u32) };
+    }
+}
+
+/// Take the device copy of `host` out of the cache, if it is there and unchanged.
+fn cache_take(slot: u32, host: &[u32]) -> Option<*mut u32> {
+    let mut c = CACHE.lock().unwrap();
+    let i = c.iter().position(|e| e.host == host.as_ptr() as usize && e.words == host.len())?;
+    let e = c.remove(i);
+    if e.sample != sample(host) {
+        unsafe { p3g_free(slot, e.dev as *mut u32) };
+        return None;
+    }
+    Some(e.dev as *mut u32)
+}
+
+/// How many matrices a Merkle tree found already on the device.
+pub fn cache_hits() -> usize {
+    CACHE_HITS.load(Ordering::Relaxed)
+}
+
+/// Calls into the C code each hold a slot: its own CUDA stream and page-locked buffer, so calls in different
+/// slots run on the card at once. The number of slots bounds how many LDEs and trees are on the card together
+/// (device memory); P3GPU_SLOTS sets it (default 4).
+struct Slots {
+    free: Mutex<Vec<u32>>,
+    ready: Condvar,
+}
+static SLOTS: Slots = Slots { free: Mutex::new(Vec::new()), ready: Condvar::new() };
+
+struct SlotGuard(u32);
+
+impl SlotGuard {
+    fn take() -> Self {
+        let mut f = SLOTS.free.lock().unwrap();
+        loop {
+            if let Some(i) = f.pop() {
+                return SlotGuard(i);
+            }
+            f = SLOTS.ready.wait(f).unwrap();
+        }
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        SLOTS.free.lock().unwrap().push(self.0);
+        SLOTS.ready.notify_one();
+    }
+}
+
+static INIT: Once = Once::new();
+static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many calls the card could not do (out of device memory, say) and the CPU did instead.
+pub fn fallbacks() -> usize {
+    FALLBACKS.load(Ordering::Relaxed)
+}
+/// Inputs smaller than this many field elements stay on the CPU.
+static MIN_WORDS: AtomicUsize = AtomicUsize::new(1 << 16);
+static LDE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static Q_CALLS: AtomicUsize = AtomicUsize::new(0);
+static T_Q: AtomicUsize = AtomicUsize::new(0);
+static TREE_CALLS: AtomicUsize = AtomicUsize::new(0);
+// Microseconds spent: LDE in total, tree rows gathered on the CPU, tree in the C code.
+static T_LDE: AtomicUsize = AtomicUsize::new(0);
+static T_STAGE: AtomicUsize = AtomicUsize::new(0);
+static T_TREE: AtomicUsize = AtomicUsize::new(0);
+static T_WAIT: AtomicUsize = AtomicUsize::new(0);
+
+fn add(t: &AtomicUsize, since: std::time::Instant) {
+    t.fetch_add(since.elapsed().as_micros() as usize, Ordering::Relaxed);
+}
+
+/// Seconds spent in the LDE hook, gathering tree rows, building trees in the C code, and waiting for a slot
+/// (summed over threads).
+pub fn times() -> [f64; 4] {
+    [&T_LDE, &T_STAGE, &T_TREE, &T_WAIT].map(|t| t.load(Ordering::Relaxed) as f64 / 1e6)
+}
+
+fn word(x: F) -> u32 {
+    // KoalaBear is one u32 in Montgomery form.
+    unsafe { transmute_copy::<F, u32>(&x) }
+}
+
+fn init() {
+    INIT.call_once(|| {
+        assert_eq!(unsafe { p3g_init() }, 0, "pq-gpu-prover: could not set up the GPU");
+        p3_batch_stark::gpu_hook::set_clock(Some(clock_us));
+        let n = std::env::var("P3GPU_SLOTS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4);
+        let n = n.clamp(1, unsafe { p3g_max_slots() });
+        *SLOTS.free.lock().unwrap() = (0..n).rev().collect();
+    });
+}
+
+/// Run LDEs and Merkle trees through the kernels from now on.
+fn clock_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// Seconds p3-batch-stark spent gathering the traces for the quotient hook (summed over threads).
+pub fn quotient_gather_seconds() -> f64 {
+    p3_batch_stark::gpu_hook::gather_seconds()
+}
+
+pub fn enable() {
+    init();
+    set_lde_hook(Some(lde_hook));
+    set_tree_hook(Some(tree_hook));
+    set_quotient_hook(Some(quotient_hook));
+}
+
+/// Back to Plonky3's CPU code.
+pub fn disable() {
+    RESIDENT_ON.store(false, Ordering::SeqCst);
+    p3_merkle_tree::device::set_device_hooks(None);
+    p3_fri::gpu_hook::set_open_hooks(None);
+    p3_batch_stark::gpu_hook::set_commit_quotient_evals(false);
+    set_lde_hook(None);
+    set_tree_hook(None);
+    set_quotient_hook(None);
+}
+
+/// Only the quotient through the kernels, LDEs and trees on the CPU: for tests.
+pub fn enable_quotient_only() {
+    init();
+    set_lde_hook(None);
+    set_tree_hook(None);
+    set_quotient_hook(Some(quotient_hook));
+}
+
+/// With `on`, the CPU computes every quotient as well and a difference panics (p3-batch-stark's check).
+pub fn check_quotients(on: bool) {
+    p3_batch_stark::gpu_hook::set_check(on);
+}
+
+/// How many quotients were checked against the CPU's and found equal.
+pub fn quotients_checked() -> usize {
+    p3_batch_stark::gpu_hook::checked()
+}
+
+/// Seconds in the C code, summed over slots: LDE copy in, kernels, copy out; tree the same; quotient the same.
+pub fn c_times() -> [f64; 9] {
+    let mut t = [0f64; 9];
+    unsafe { p3g_times(t.as_mut_ptr()) };
+    t
+}
+
+/// True when built for a GPU, false when the kernels run on the CPU.
+pub fn is_gpu() -> bool {
+    unsafe { p3g_is_gpu() != 0 }
+}
+
+/// Inputs smaller than `words` field elements stay on the CPU (default 2^16).
+pub fn set_min_words(words: usize) {
+    MIN_WORDS.store(words, Ordering::SeqCst);
+}
+
+/// How many quotients the kernels have done, and the seconds spent on them (summed over threads).
+pub fn quotients() -> (usize, f64) {
+    (Q_CALLS.load(Ordering::SeqCst), T_Q.load(Ordering::Relaxed) as f64 / 1e6)
+}
+
+/// How many LDEs and Merkle trees the kernels have done.
+pub fn calls() -> (usize, usize) {
+    (LDE_CALLS.load(Ordering::SeqCst), TREE_CALLS.load(Ordering::SeqCst))
+}
+
+/// Copy out of the slot's page-locked buffer on several threads (the destination's pages get touched in
+/// parallel). Plain threads, not rayon: this runs holding a slot, and a rayon worker waiting here could pick up
+/// another prover task that waits for a slot, and deadlock.
+fn copy_out(src: *const u32, dst: &mut [u32]) {
+    let src = unsafe { std::slice::from_raw_parts(src, dst.len()) };
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    let chunk = dst.len().div_ceil(threads).max(1 << 16);
+    std::thread::scope(|sc| {
+        for (d, s) in dst.chunks_mut(chunk).zip(src.chunks(chunk)) {
+            sc.spawn(move || d.copy_from_slice(s));
+        }
+    });
+}
+
+fn lde_hook(req: &LdeRequest<'_>) -> Option<Vec<u32>> {
+    if req.field != type_name::<F>() || req.values.len() < MIN_WORDS.load(Ordering::SeqCst) {
+        return None;
+    }
+    let h = req.values.len() / req.width;
+    let n = (h << req.added_bits) * req.width;
+    let t0 = std::time::Instant::now();
+    let g = SlotGuard::take();
+    add(&T_WAIT, t0);
+    let t0 = std::time::Instant::now();
+    let mut buf: *const u32 = std::ptr::null();
+    let mut dev: *mut u32 = std::ptr::null_mut();
+    let rc = unsafe {
+        p3g_lde(
+            g.0,
+            req.values.as_ptr(), h as u64, req.width as u64, req.added_bits as u32, req.shift, req.g_small,
+            req.g_big, word(F::ONE), &mut buf, 1, &mut dev,
+        )
+    };
+    if rc != 0 || buf.is_null() || dev.is_null() {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let mut out = Vec::<u32>::with_capacity(n);
+    // Every word is written by copy_out below.
+    unsafe { out.set_len(n) };
+    copy_out(buf, &mut out);
+    cache_put(g.0, &out, dev);
+    add(&T_LDE, t0);
+    LDE_CALLS.fetch_add(1, Ordering::SeqCst);
+    Some(out)
+}
+
+fn tree_hook(t: &HookTypes, layers: &[HookLayer<'_>]) -> Option<Vec<Vec<u32>>> {
+    if (RESIDENT_ON.load(Ordering::Relaxed) || CPU_ONLY.load(Ordering::Relaxed)) && !device_allowed() {
+        return None;
+    }
+    if t.field != type_name::<F>()
+        || t.digest_word != type_name::<u8>()
+        || t.hasher != type_name::<TreeHash>()
+        || t.compressor != type_name::<TreeCompress>()
+        || t.arity != 2
+        || t.digest_elems != 32
+        || layers[1..].iter().any(|l| l.arity != 2)
+    {
+        return None;
+    }
+    let leaf_words: usize = layers[0].matrices.iter().map(|m| m.height * m.width).sum();
+    if leaf_words < MIN_WORDS.load(Ordering::SeqCst) {
+        return None;
+    }
+
+    // Matrices not stored as plain pieces are gathered row by row first, before taking a slot: rayon must not
+    // run while a slot is held (a waiting worker could pick up another task that waits for one).
+    enum Src<'b> {
+        Raw(&'b [p3_matrix::RawPart]),
+        Gathered(Vec<u32>, usize),
+    }
+    let t1 = std::time::Instant::now();
+    let srcs: Vec<Vec<Src<'_>>> = layers
+        .iter()
+        .map(|l| {
+            l.matrices
+                .iter()
+                .map(|m| {
+                    let raw = m.parts.as_deref().filter(|ps| {
+                        ps.iter().all(|p| p.row_bytes % 4 == 0 && p.height == m.height)
+                            && ps.iter().map(|p| p.row_bytes / 4).sum::<usize>() == m.width
+                    });
+                    match raw {
+                        Some(ps) => Src::Raw(ps),
+                        None => {
+                            let mut data = vec![0u32; m.height * m.width];
+                            if m.width > 0 {
+                                let band = (4096 / m.width).max(1) * m.width;
+                                data.par_chunks_mut(band)
+                                    .enumerate()
+                                    .for_each(|(k, chunk)| (m.copy_rows)(k * (band / m.width), chunk));
+                            }
+                            Src::Gathered(data, m.width)
+                        }
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    add(&T_STAGE, t1);
+
+    let t0 = std::time::Instant::now();
+    let g = SlotGuard::take();
+    add(&T_WAIT, t0);
+    let t0 = std::time::Instant::now();
+
+    // Every matrix as device parts, in layer order: from the cache, or uploaded as they lie.
+    let mut parts = Vec::new();
+    let mut to_free: Vec<*mut u32> = Vec::new();
+    let (mut first, mut count, mut computed, mut padded, mut inj) = (vec![], vec![], vec![], vec![], vec![]);
+    let mut failed = false;
+    let mut put = |host: &[u32], width: usize, cached: bool, parts: &mut Vec<PartRef>| {
+        let dev = match cached.then(|| cache_take(g.0, host)).flatten() {
+            Some(d) => {
+                CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                d
+            }
+            None => unsafe { p3g_upload(g.0, host.as_ptr(), host.len() as u64) },
+        };
+        if dev.is_null() {
+            failed = true;
+        } else {
+            to_free.push(dev);
+        }
+        parts.push(PartRef { ptr: dev, width: width as u64 });
+    };
+    for (l, ls) in layers.iter().zip(&srcs) {
+        first.push(parts.len() as u32);
+        computed.push(l.computed as u64);
+        padded.push(l.padded as u64);
+        inj.push(l.matrices.first().map_or(0, |m| m.height as u64));
+        for src in ls {
+            match src {
+                Src::Raw(ps) => {
+                    for p in ps.iter() {
+                        let width = p.row_bytes / 4;
+                        if width == 0 || p.height == 0 {
+                            continue;
+                        }
+                        // The matrix is borrowed for this call, so its rows are valid to read.
+                        let host = unsafe { std::slice::from_raw_parts(p.ptr.cast::<u32>(), width * p.height) };
+                        put(host, width, true, &mut parts);
+                    }
+                }
+                Src::Gathered(data, width) => {
+                    if !data.is_empty() {
+                        put(data, *width, false, &mut parts);
+                    }
+                }
+            }
+        }
+        count.push(parts.len() as u32 - *first.last().unwrap());
+    }
+    let give_up = |to_free: &[*mut u32]| {
+        for &d in to_free {
+            unsafe { p3g_free(g.0, d) };
+        }
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        None
+    };
+    if failed {
+        return give_up(&to_free);
+    }
+
+    let total: usize = padded.iter().sum::<u64>() as usize * TD;
+    let mut buf: *const u32 = std::ptr::null();
+    let rc = unsafe {
+        p3g_tree(
+            g.0,
+            parts.as_ptr(), first.as_ptr(), count.as_ptr(), computed.as_ptr(), padded.as_ptr(), inj.as_ptr(),
+            layers.len() as u32, &mut buf, 0, 0, std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 || buf.is_null() {
+        return give_up(&to_free);
+    }
+    let mut out = Vec::<u32>::with_capacity(total);
+    // Every word is written by copy_out below.
+    unsafe { out.set_len(total) };
+    copy_out(buf, &mut out);
+    for d in to_free {
+        unsafe { p3g_free(g.0, d) };
+    }
+    add(&T_TREE, t0);
+    TREE_CALLS.fetch_add(1, Ordering::SeqCst);
+    let mut res = Vec::with_capacity(layers.len());
+    let mut off = 0usize;
+    for &p in &padded {
+        let n = p as usize * TD;
+        res.push(out[off..off + n].to_vec());
+        off += n;
+    }
+    Some(res)
+}
+
+fn quotient_hook(req: &QuotientRequest<'_>) -> Option<Vec<u32>> {
+    type EF = p3_field::extension::BinomialExtensionField<F, 8>;
+    if CPU_ONLY.load(Ordering::Relaxed) {
+        return None;
+    }
+    if let Some(dev) = &req.device {
+        let (mut nb, mut ne) = (0u32, 0u32);
+        let d = unsafe { p3g_quotient_limits(&mut nb, &mut ne) } as usize;
+        if req.field != type_name::<F>() || req.challenge != type_name::<EF>() || req.ext_degree != d
+            || req.base_regs > nb || req.ext_regs > ne
+        {
+            return None;
+        }
+        return quotient_from_device(req, dev);
+    }
+    let (mut nb, mut ne) = (0u32, 0u32);
+    let d = unsafe { p3g_quotient_limits(&mut nb, &mut ne) } as usize;
+    if req.field != type_name::<F>()
+        || req.challenge != type_name::<EF>()
+        || req.ext_degree != d
+        || req.base_regs > nb
+        || req.ext_regs > ne
+        || req.rows * req.main_width.max(1) < MIN_WORDS.load(Ordering::SeqCst)
+    {
+        return None;
+    }
+    if std::env::var_os("P3GPU_STATS").is_some() {
+        eprintln!(
+            "quotient: {} rows, {} instructions, {} base and {} extension registers, main width {}, perm width {}",
+            req.rows, req.code.len() / 4, req.base_regs, req.ext_regs, req.main_width, req.perm_width
+        );
+    }
+    let t0 = std::time::Instant::now();
+    let g = SlotGuard::take();
+    add(&T_WAIT, t0);
+    let t0 = std::time::Instant::now();
+    let mut out = vec![0u32; req.rows * d];
+    let sel: [*const u32; 4] = req.selectors.map(|s| s.as_ptr());
+    let rc = unsafe {
+        p3g_quotient(
+            g.0, req.code.as_ptr(), (req.code.len() / 4) as u64, req.base_consts.as_ptr(),
+            req.base_consts.len() as u64, req.ext_consts.as_ptr(), (req.ext_consts.len() / d) as u64,
+            req.rows as u64, req.next_step as u64, req.main.as_ptr(), req.main_width as u64, req.prep.as_ptr(),
+            req.prep_width as u64, req.perm.as_ptr(), req.perm_width as u64, req.perm_height.max(1) as u64,
+            sel.as_ptr(), word(F::from_u32(3)), out.as_mut_ptr(),
+        )
+    };
+    drop(g);
+    if rc != 0 {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    add(&T_Q, t0);
+    Q_CALLS.fetch_add(1, Ordering::SeqCst);
+    Some(out)
+}
+
+// ---- matrices kept on the device: LDEs committed there, opened there (vendor p3-merkle-tree, p3-fri) ----
+
+struct DevMat {
+    ptr: usize,
+    height: usize,
+    width: usize,
+}
+
+/// A tree kept on the device: its LDEs, and its digest layers (address, digests).
+struct DevTree {
+    mats: Vec<DevMat>,
+    layers: Vec<(usize, usize)>,
+}
+
+static REG: Mutex<Option<std::collections::HashMap<u64, DevTree>>> = Mutex::new(None);
+/// Digest layers longer than this stay on the device; shorter ones are copied back with the commit.
+const TOP_DIGESTS: usize = 4096;
+static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(1);
+/// Bytes of LDEs on the device now, and the most allowed (P3GPU_RESIDENT_GB, default 18).
+static RESIDENT: AtomicUsize = AtomicUsize::new(0);
+static RESIDENT_MAX: AtomicUsize = AtomicUsize::new(18 << 30);
+static RESIDENT_PEAK: AtomicUsize = AtomicUsize::new(0);
+static DEV_COMMITS: AtomicUsize = AtomicUsize::new(0);
+static DEV_DECLINED: AtomicUsize = AtomicUsize::new(0);
+static DEV_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+static DEV_REDUCES: AtomicUsize = AtomicUsize::new(0);
+
+/// Commits kept on the device, commits it declined (no room), whole matrices copied back, reductions done there,
+/// and the most bytes held at once.
+pub fn resident_stats() -> [usize; 5] {
+    [
+        DEV_COMMITS.load(Ordering::Relaxed),
+        DEV_DECLINED.load(Ordering::Relaxed),
+        DEV_DOWNLOADS.load(Ordering::Relaxed),
+        DEV_REDUCES.load(Ordering::Relaxed),
+        RESIDENT_PEAK.load(Ordering::Relaxed),
+    ]
+}
+
+fn with_reg<R>(f: impl FnOnce(&mut std::collections::HashMap<u64, DevTree>) -> R) -> R {
+    let mut g = REG.lock().unwrap();
+    f(g.get_or_insert_with(Default::default))
+}
+
+fn mat_ptr(handle: u64, mat: usize) -> Option<(usize, usize, usize)> {
+    with_reg(|r| r.get(&handle).and_then(|t| t.mats.get(mat)).map(|m| (m.ptr, m.height, m.width)))
+}
+
+fn reserve(bytes: usize) -> bool {
+    let max = RESIDENT_MAX.load(Ordering::Relaxed);
+    let mut cur = RESIDENT.load(Ordering::Relaxed);
+    loop {
+        if cur + bytes > max {
+            return false;
+        }
+        match RESIDENT.compare_exchange(cur, cur + bytes, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => {
+                RESIDENT_PEAK.fetch_max(cur + bytes, Ordering::Relaxed);
+                return true;
+            }
+            Err(c) => cur = c,
+        }
+    }
+}
+
+
+/// The Frobenius factors (3^((p-1)/8))^k, k = 0..7, for x^8 = 3.
+fn frob() -> [u32; 8] {
+    let c = F::from_u32(3).exp_u64((0x7f000001u64 - 1) / 8);
+    core::array::from_fn(|k| word(c.exp_u64(k as u64)))
+}
+
+fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p3_merkle_tree::device::DeviceCommitted> {
+    let t = req.types;
+    if t.field != type_name::<F>()
+        || t.digest_word != type_name::<u8>()
+        || t.hasher != type_name::<TreeHash>()
+        || t.compressor != type_name::<TreeCompress>()
+        || t.arity != 2
+        || t.digest_elems != 32
+        || req.layers[1..].iter().any(|l| l.arity != 2)
+        || req.jobs.iter().any(|j| j.field != type_name::<F>())
+    {
+        return None;
+    }
+    if !device_allowed() {
+        return None;
+    }
+    let bytes: usize = req.jobs.iter().map(|j| (j.height << j.added_bits) * j.width * 4).sum();
+    if !reserve(bytes) {
+        DEV_DECLINED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let t0 = std::time::Instant::now();
+    let g = SlotGuard::take();
+    add(&T_WAIT, t0);
+    let t0 = std::time::Instant::now();
+    let mut devs: Vec<*mut u32> = Vec::with_capacity(req.jobs.len());
+    let fail = |devs: &[*mut u32]| {
+        for &d in devs {
+            unsafe { p3g_free(g.0, d) };
+        }
+        RESIDENT.fetch_sub(bytes, Ordering::SeqCst);
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        None
+    };
+    for j in req.jobs {
+        let mut dev: *mut u32 = std::ptr::null_mut();
+        let rc = unsafe {
+            p3g_lde(
+                g.0, j.values.as_ptr(), j.height as u64, j.width as u64, j.added_bits as u32, j.shift, j.g_small,
+                j.g_big, word(F::ONE), std::ptr::null_mut(), 1, &mut dev,
+            )
+        };
+        if rc != 0 || dev.is_null() {
+            return fail(&devs);
+        }
+        devs.push(dev);
+    }
+    add(&T_LDE, t0);
+    let t1 = std::time::Instant::now();
+    let mut parts = Vec::new();
+    let (mut first, mut count, mut computed, mut padded, mut inj) = (vec![], vec![], vec![], vec![], vec![]);
+    for l in &req.layers {
+        first.push(parts.len() as u32);
+        computed.push(l.computed as u64);
+        padded.push(l.padded as u64);
+        inj.push(l.matrices.first().map_or(0, |&m| (req.jobs[m].height << req.jobs[m].added_bits) as u64));
+        for &m in &l.matrices {
+            parts.push(PartRef { ptr: devs[m], width: req.jobs[m].width as u64 });
+        }
+        count.push(parts.len() as u32 - *first.last().unwrap());
+    }
+    let mut buf: *const u32 = std::ptr::null();
+    let mut dev_layers: Vec<*mut u32> = vec![std::ptr::null_mut(); req.layers.len()];
+    let rc = unsafe {
+        p3g_tree(
+            g.0, parts.as_ptr(), first.as_ptr(), count.as_ptr(), computed.as_ptr(), padded.as_ptr(), inj.as_ptr(),
+            req.layers.len() as u32, &mut buf, 1, TOP_DIGESTS as u64, dev_layers.as_mut_ptr(),
+        )
+    };
+    if rc != 0 || buf.is_null() {
+        return fail(&devs);
+    }
+    // The short layers, copied back; the rest left empty on the host and read from the device when opened.
+    let mut layers = Vec::with_capacity(padded.len());
+    let mut off = 0usize;
+    for &p in &padded {
+        let p = p as usize;
+        if p <= TOP_DIGESTS {
+            let n = p * TD;
+            layers.push(unsafe { std::slice::from_raw_parts(buf.add(off), n) }.to_vec());
+            off += n;
+        } else {
+            layers.push(Vec::new());
+        }
+    }
+    drop(g);
+    add(&T_TREE, t1);
+    let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed) as u64;
+    let mats = req
+        .jobs
+        .iter()
+        .zip(&devs)
+        .map(|(j, &d)| DevMat { ptr: d as usize, height: j.height << j.added_bits, width: j.width })
+        .collect();
+    let tree_layers = dev_layers.iter().zip(&padded).map(|(&p, &n)| (p as usize, n as usize)).collect();
+    with_reg(|r| r.insert(handle, DevTree { mats, layers: tree_layers }));
+    DEV_COMMITS.fetch_add(1, Ordering::Relaxed);
+    Some(p3_merkle_tree::device::DeviceCommitted { handle, layers })
+}
+
+fn dev_rows(handle: u64, req: &[(usize, usize)], out: &mut [u32]) -> bool {
+    let Some((addrs, lens)) = with_reg(|r| {
+        let mats = &r.get(&handle)?.mats;
+        let mut addrs = Vec::with_capacity(req.len());
+        let mut lens = Vec::with_capacity(req.len());
+        for &(m, row) in req {
+            let dm = mats.get(m)?;
+            if row >= dm.height {
+                return None;
+            }
+            addrs.push((dm.ptr + row * dm.width * 4) as u64);
+            lens.push(dm.width as u64);
+        }
+        Some((addrs, lens))
+    }) else {
+        return false;
+    };
+    if lens.iter().sum::<u64>() as usize != out.len() {
+        return false;
+    }
+    let g = SlotGuard::take();
+    let mut buf: *const u32 = std::ptr::null();
+    let rc = unsafe { p3g_gather(g.0, addrs.as_ptr(), lens.as_ptr(), addrs.len() as u64, &mut buf) };
+    if rc != 0 || buf.is_null() {
+        return false;
+    }
+    out.copy_from_slice(unsafe { std::slice::from_raw_parts(buf, out.len()) });
+    true
+}
+
+fn dev_siblings(handle: u64, req: &[(usize, usize)], out: &mut [u32]) -> bool {
+    let Some(addrs) = with_reg(|r| {
+        let t = r.get(&handle)?;
+        req.iter()
+            .map(|&(l, i)| {
+                let &(p, n) = t.layers.get(l)?;
+                (i < n && p != 0).then_some((p + i * TD * 4) as u64)
+            })
+            .collect::<Option<Vec<u64>>>()
+    }) else {
+        return false;
+    };
+    if out.len() != req.len() * TD {
+        return false;
+    }
+    let lens = vec![TD as u64; addrs.len()];
+    let g = SlotGuard::take();
+    let mut buf: *const u32 = std::ptr::null();
+    let rc = unsafe { p3g_gather(g.0, addrs.as_ptr(), lens.as_ptr(), addrs.len() as u64, &mut buf) };
+    if rc != 0 || buf.is_null() {
+        return false;
+    }
+    out.copy_from_slice(unsafe { std::slice::from_raw_parts(buf, out.len()) });
+    true
+}
+
+fn dev_download(handle: u64, mat: usize, out: &mut [u32]) -> bool {
+    let Some((ptr, h, w)) = mat_ptr(handle, mat) else { return false };
+    if h * w != out.len() {
+        return false;
+    }
+    DEV_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
+    let g = SlotGuard::take();
+    let mut buf: *const u32 = std::ptr::null();
+    let rc = unsafe { p3g_download(g.0, ptr as *const u32, out.len() as u64, &mut buf) };
+    if rc != 0 || buf.is_null() {
+        return false;
+    }
+    copy_out(buf, out);
+    true
+}
+
+fn dev_free(handle: u64) {
+    if let Some(t) = with_reg(|r| r.remove(&handle)) {
+        let bytes: usize = t.mats.iter().map(|m| m.height * m.width * 4).sum();
+        for m in t.mats {
+            unsafe { p3g_free(0, m.ptr as *mut u32) };
+        }
+        for (p, _) in t.layers {
+            unsafe { p3g_free(0, p as *mut u32) };
+        }
+        RESIDENT.fetch_sub(bytes, Ordering::SeqCst);
+    }
+}
+
+fn dev_dims(handle: u64) -> Option<Vec<(usize, usize)>> {
+    with_reg(|r| r.get(&handle).map(|t| t.mats.iter().map(|m| (m.height, m.width)).collect()))
+}
+
+fn dev_bary(req: &p3_fri::gpu_hook::BaryRequest<'_>) -> Option<Vec<u32>> {
+    if req.ext_degree != 8 || req.z.len() != 8 {
+        return None;
+    }
+    let (ptr, h, w) = mat_ptr(req.handle, req.mat)?;
+    if w != req.width || req.rows > h {
+        return None;
+    }
+    let g = SlotGuard::take();
+    let mut out = vec![0u32; w * 8];
+    let fr = frob();
+    let rc = unsafe {
+        p3g_bary(
+            g.0, ptr as *const u32, w as u64, req.rows as u64, req.g, req.omega, req.z.as_ptr(), fr.as_ptr(),
+            word(F::from_u32(3)), word(F::ONE), out.as_mut_ptr(),
+        )
+    };
+    (rc == 0).then_some(out)
+}
+
+fn dev_reduce(req: &p3_fri::gpu_hook::ReduceRequest<'_>) -> Option<Vec<u32>> {
+    if req.ext_degree != 8 || req.points.len() > 8 {
+        return None;
+    }
+    let terms = req
+        .terms
+        .iter()
+        .map(|t| {
+            let (ptr, h, w) = mat_ptr(t.handle, t.mat)?;
+            if w != t.width || h != req.height || t.width * 8 > req.alpha_pows.len() {
+                return None;
+            }
+            Some(Term {
+                m: ptr as *const u32,
+                width: w as u64,
+                point: t.point as u64,
+                coeff: t.coeff.try_into().ok()?,
+                y: t.y.try_into().ok()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let points: Vec<u32> = req.points.iter().flatten().copied().collect();
+    let g = SlotGuard::take();
+    let mut buf: *const u32 = std::ptr::null();
+    let fr = frob();
+    let rc = unsafe {
+        p3g_reduce(
+            g.0, req.height as u64, req.g, req.omega, points.as_ptr(), req.points.len() as u64,
+            req.alpha_pows.as_ptr(), (req.alpha_pows.len() / 8) as u64, terms.as_ptr(), terms.len() as u64,
+            fr.as_ptr(), word(F::from_u32(3)), word(F::ONE), &mut buf,
+        )
+    };
+    if rc != 0 || buf.is_null() {
+        return None;
+    }
+    let mut out = Vec::<u32>::with_capacity(req.height * 8);
+    // Every word is written by copy_out below.
+    unsafe { out.set_len(req.height * 8) };
+    copy_out(buf, &mut out);
+    DEV_REDUCES.fetch_add(1, Ordering::Relaxed);
+    Some(out)
+}
+
+fn quotient_from_device(req: &QuotientRequest<'_>, dev: &p3_batch_stark::gpu_hook::DeviceSources) -> Option<Vec<u32>> {
+    let src = |s: (u64, usize)| -> Option<(usize, usize)> {
+        let (ptr, h, w) = mat_ptr(s.0, s.1)?;
+        (h >= req.rows).then_some((ptr, w))
+    };
+    let (main, mw) = src(dev.main)?;
+    if mw != req.main_width {
+        return None;
+    }
+    let (prep, pw) = match dev.prep {
+        Some(p) => src(p)?,
+        None => (0, 0),
+    };
+    let (perm, permw) = match dev.perm {
+        Some(p) => src(p)?,
+        None => (0, 0),
+    };
+    let d = 8;
+    let t0 = std::time::Instant::now();
+    let g = SlotGuard::take();
+    add(&T_WAIT, t0);
+    let t0 = std::time::Instant::now();
+    let mut out = vec![0u32; req.rows * d];
+    let sel: [*const u32; 4] = req.selectors.map(|s| s.as_ptr());
+    let rc = unsafe {
+        p3g_quotient_dev(
+            g.0, req.code.as_ptr(), (req.code.len() / 4) as u64, req.base_consts.as_ptr(),
+            req.base_consts.len() as u64, req.ext_consts.as_ptr(), (req.ext_consts.len() / d) as u64,
+            req.rows as u64, req.next_step as u64, main as *const u32, mw as u64, prep as *const u32, pw as u64,
+            perm as *const u32, permw as u64, sel.as_ptr(), word(F::from_u32(3)), out.as_mut_ptr(),
+        )
+    };
+    drop(g);
+    if rc != 0 {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    add(&T_Q, t0);
+    Q_CALLS.fetch_add(1, Ordering::SeqCst);
+    Some(out)
+}
+
+static DEVICE_HOOKS: p3_merkle_tree::device::DeviceHooks = p3_merkle_tree::device::DeviceHooks {
+    commit: dev_commit,
+    rows: dev_rows,
+    siblings: dev_siblings,
+    download: dev_download,
+    free: dev_free,
+};
+
+static OPEN_HOOKS: p3_fri::gpu_hook::OpenHooks =
+    p3_fri::gpu_hook::OpenHooks { dims: dev_dims, bary: dev_bary, reduce: dev_reduce };
+
+/// Keep each proof's LDEs on the device from commit to opening: committed there, the quotient computed from
+/// them there, opened there; only digests, opened rows and the reduced openings come back. Commits that do not
+/// fit (P3GPU_RESIDENT_GB) run on the CPU, which gives the same proof.
+pub fn enable_resident() {
+    init();
+    if let Some(gb) = std::env::var("P3GPU_RESIDENT_GB").ok().and_then(|v| v.parse::<usize>().ok()) {
+        RESIDENT_MAX.store(gb << 30, Ordering::SeqCst);
+    }
+    set_lde_hook(None);
+    // Trees built on the host (FRI's commit phase) through the kernels too, for proofs on the device.
+    set_tree_hook(Some(tree_hook));
+    set_quotient_hook(Some(quotient_hook));
+    p3_merkle_tree::device::set_device_hooks(Some(&DEVICE_HOOKS));
+    p3_fri::gpu_hook::set_open_hooks(Some(&OPEN_HOOKS));
+    p3_batch_stark::gpu_hook::set_commit_quotient_evals(true);
+    if let Some(n) = std::env::var("P3GPU_PROOFS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        PROOFS_MAX.store(n, Ordering::SeqCst);
+    }
+    RESIDENT_ON.store(true, Ordering::SeqCst);
+}
+
+// ---- whole proofs on the device or on the CPU, never half of each ----
+
+static RESIDENT_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PROOFS_ON_DEVICE: AtomicUsize = AtomicUsize::new(0);
+static PROOFS_MAX: AtomicUsize = AtomicUsize::new(6);
+static PROOFS_GPU: AtomicUsize = AtomicUsize::new(0);
+static PROOFS_CPU: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static NO_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run one proof: its commits kept on the device if fewer than P3GPU_PROOFS (default 6) proofs are there now,
+/// all on the CPU otherwise. A proof that starts on the CPU stays there, so none is split.
+pub fn proof_scope<R>(f: impl FnOnce() -> R) -> R {
+    if !RESIDENT_ON.load(Ordering::Relaxed) {
+        return f();
+    }
+    let max = PROOFS_MAX.load(Ordering::Relaxed);
+    let got = PROOFS_ON_DEVICE
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < max).then_some(n + 1))
+        .is_ok();
+    let before = NO_DEVICE.with(|c| c.replace(!got));
+    if got {
+        PROOFS_GPU.fetch_add(1, Ordering::Relaxed);
+    } else {
+        PROOFS_CPU.fetch_add(1, Ordering::Relaxed);
+    }
+    struct Restore(bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NO_DEVICE.with(|c| c.set(self.0));
+            if self.1 {
+                PROOFS_ON_DEVICE.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+    let _r = Restore(before, got);
+    f()
+}
+
+/// Proofs run on the device and on the CPU (proof_scope).
+pub fn proof_counts() -> (usize, usize) {
+    (PROOFS_GPU.load(Ordering::Relaxed), PROOFS_CPU.load(Ordering::Relaxed))
+}
+
+static CPU_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// With `on`, nothing new goes to the device (matrices already there can still be read back): to time the
+/// CPU against the GPU in one process.
+pub fn set_cpu_only(on: bool) {
+    CPU_ONLY.store(on, Ordering::SeqCst);
+}
+
+fn device_allowed() -> bool {
+    !CPU_ONLY.load(Ordering::Relaxed) && !NO_DEVICE.with(|c| c.get())
+}

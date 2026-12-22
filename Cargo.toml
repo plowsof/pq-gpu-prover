@@ -1,0 +1,13 @@
+[workspace]
+members = ["gpu", "blake2s-hash"]
+exclude = ["vendor"]
+resolver = "2"
+
+# Plonky3 with the hooks the GPU code sets (vendor/, each change marked in its source).
+[patch.crates-io]
+p3-dft = { path = "vendor/p3-dft" }
+p3-merkle-tree = { path = "vendor/p3-merkle-tree" }
+p3-matrix = { path = "vendor/p3-matrix" }
+p3-batch-stark = { path = "vendor/p3-batch-stark" }
+p3-commit = { path = "vendor/p3-commit" }
+p3-fri = { path = "vendor/p3-fri" }

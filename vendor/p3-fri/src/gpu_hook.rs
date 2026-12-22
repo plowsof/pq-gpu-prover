@@ -1,0 +1,72 @@
+//! Added to this copy of p3-fri (pq-zk/vendor): hooks that open matrices kept on a device, such as a GPU
+//! (`Mmcs::commit_ldes_on_device`), without copying them back. With no hooks set nothing changes.
+//!
+//! Field elements are 32-bit words (Montgomery form for MontyField31 fields); an extension element is its
+//! basis coefficients in order. Every result is a field value fixed by the inputs, so the device may compute it
+//! in any order and must return exactly what the CPU code would.
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// One term of a reduced opening (see [`ReduceRequest`]).
+pub struct ReduceTerm<'a> {
+    pub handle: u64,
+    pub mat: usize,
+    pub width: usize,
+    /// Index into the request's points.
+    pub point: usize,
+    /// alpha to this term's offset.
+    pub coeff: &'a [u32],
+    /// sum_i alpha^i y_i over the matrix's claimed values at the point.
+    pub y: &'a [u32],
+}
+
+/// For the `height` rows j of a group of matrices (bit-reversed LDEs, row j at x_j = g * omega^bitrev(j)),
+/// with omega a generator of the subgroup of that size:
+///
+///     reduced[j] = sum over terms of coeff * (y - sum_i alpha^i * f_i(x_j)) / (z_point - x_j)
+///
+/// `alpha_pows` holds alpha^0 .. alpha^(w-1), w the widest matrix.
+pub struct ReduceRequest<'a> {
+    pub ext_degree: usize,
+    pub height: usize,
+    pub g: u32,
+    pub omega: u32,
+    pub points: &'a [Vec<u32>],
+    pub alpha_pows: &'a [u32],
+    pub terms: Vec<ReduceTerm<'a>>,
+}
+
+/// For the first `rows` rows j of a matrix (row j at x_j = g * omega^bitrev(j), omega of order `rows`), every
+/// column's sum_j f(x_j) * x_j / (z - x_j), `width` extension values.
+pub struct BaryRequest<'a> {
+    pub ext_degree: usize,
+    pub handle: u64,
+    pub mat: usize,
+    pub rows: usize,
+    pub width: usize,
+    pub g: u32,
+    pub omega: u32,
+    pub z: &'a [u32],
+}
+
+pub struct OpenHooks {
+    /// The `(height, width)` of each matrix of a handle.
+    pub dims: fn(u64) -> Option<Vec<(usize, usize)>>,
+    pub bary: fn(&BaryRequest<'_>) -> Option<Vec<u32>>,
+    pub reduce: fn(&ReduceRequest<'_>) -> Option<Vec<u32>>,
+}
+
+static HOOKS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_open_hooks(hooks: Option<&'static OpenHooks>) {
+    HOOKS.store(hooks.map_or(0, |h| h as *const OpenHooks as usize), Ordering::SeqCst);
+}
+
+pub(crate) fn hooks() -> Option<&'static OpenHooks> {
+    match HOOKS.load(Ordering::SeqCst) {
+        0 => None,
+        // Only ever stored from a &'static OpenHooks.
+        p => Some(unsafe { &*(p as *const OpenHooks) }),
+    }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "pq-gpu-prover"
+version = "0.1.0"
+edition = "2021"
+description = "KoalaBear coset LDEs, BLAKE2s Merkle trees, the quotient and the openings on a GPU, through hooks in vendor/ copies of Plonky3's crates; without the cuda feature the same code runs on the CPU, to test it"
+license = "MIT OR Apache-2.0"
+
+
+[features]
+# Build the kernels with nvcc and run them on an NVIDIA GPU (CUDA_ARCH, default 89).
+cuda = []
+
+[dependencies]
+p3-batch-stark = "0.9.0-rc.2"
+p3-commit = "0.9.0-rc.2"
+p3-fri = "0.9.0-rc.2"
+p3-dft = "0.9.0-rc.2"
+p3-field = "0.9.0-rc.2"
+p3-koala-bear = "0.9.0-rc.2"
+p3-matrix = "0.9.0-rc.2"
+p3-merkle-tree = "0.9.0-rc.2"
+p3-symmetric = "0.9.0-rc.2"
+rayon = "1"
+pq-blake2s-hash = { path = "../blake2s-hash" }
+
+[dev-dependencies]
+rand = { version = "0.10.1", features = ["std_rng"] }
+
+[build-dependencies]
+cc = "1"
