@@ -1399,6 +1399,33 @@ pub fn enable_rebuild(min_rows: usize) {
     }
     REBUILD_MIN_ROWS.store(min_rows, Ordering::SeqCst);
     p3_batch_stark::gpu_hook::set_trace_stand_in((min_rows != usize::MAX).then_some(stand_in as _));
+    p3_batch_stark::gpu_hook::set_trace_expand(Some(table_from_bus));
+}
+
+/// The fewest rows of a BLAKE2s table that is rebuilt (usize::MAX: none is). The circuit's prover may hand over such
+/// a table as its bus columns alone (p3-circuit-prover's set_blake2s_bus_trace).
+pub fn rebuild_min_rows() -> usize {
+    REBUILD_MIN_ROWS.load(Ordering::Relaxed)
+}
+
+/// The whole BLAKE2s table of a trace that holds only its bus columns, made on the CPU: for a commit that does not
+/// rebuild it on the card.
+fn table_from_bus(t: &p3_batch_stark::gpu_hook::TraceSource<'_>, out: &mut [u32]) -> bool {
+    const W: usize = BLAKE2S_TABLE_WIDTH;
+    if t.table_width != W || out.len() != t.height * W {
+        return false;
+    }
+    let Some((inputs, n_ops)) = b2_inputs(t.values, t.width, t.height) else {
+        return false;
+    };
+    let (one, r2) = (word(F::ONE), mont_r2());
+    out[..n_ops * BLAKE2S_TABLE_ROWS * W].par_chunks_mut(1024 * W).enumerate().for_each(|(c, o)| {
+        let rows: Vec<u64> = (0..o.len() / W).map(|r| (c * 1024 + r) as u64).collect();
+        unsafe {
+            p3g_b2_table_rows(inputs.as_ptr(), n_ops as u64, rows.as_ptr(), rows.len() as u64, one, r2, o.as_mut_ptr())
+        };
+    });
+    true
 }
 
 /// BLAKE2s tables committed as stand-ins (stand_in): the address of the zeros given in their place, and their inputs.
@@ -1407,16 +1434,16 @@ static STOOD_IN: Mutex<Vec<(usize, (Vec<u32>, usize))>> = Mutex::new(Vec::new())
 /// The prover's trace stand-in (p3_batch_stark::gpu_hook::set_trace_stand_in): a BLAKE2s table that will be rebuilt
 /// is not copied for its commit, as only its inputs are read; they are taken now, under the address of the zeros
 /// committed in its place. P3GPU_COPY_TRACES set: copied as before.
-fn stand_in(values: &[u32], width: usize, height: usize, addr: usize) -> bool {
-    if width != BLAKE2S_TABLE_WIDTH
-        || height < REBUILD_MIN_ROWS.load(Ordering::Relaxed)
+fn stand_in(t: &p3_batch_stark::gpu_hook::TraceSource<'_>, addr: usize) -> bool {
+    if t.table_width != BLAKE2S_TABLE_WIDTH
+        || t.height < REBUILD_MIN_ROWS.load(Ordering::Relaxed)
         || CPU_ONLY.load(Ordering::Relaxed)
         || !device_allowed()
         || std::env::var_os("P3GPU_COPY_TRACES").is_some()
     {
         return false;
     }
-    let Some(found) = b2_inputs(values, height) else {
+    let Some(found) = b2_inputs(t.values, t.width, t.height) else {
         return false;
     };
     STOOD_IN.lock().unwrap().push((addr, found));
@@ -1468,16 +1495,16 @@ fn from_word(x: u32) -> F {
 
 /// The compression inputs of a prover's BLAKE2s table (p3-circuit-prover's Blake2sCompressAir::trace_to_matrix:
 /// BLAKE2S_TABLE_ROWS rows a compression, then zero rows), and how many compressions, read back from the 16 bus
-/// columns of each compression's first four rows, which hold its 56 16-bit input halves. None if `values` is not
-/// such a table: the table made again from the inputs must equal it on a sample of rows (every row with
-/// P3GPU_REBUILD_CHECK=1).
-fn b2_inputs(values: &[u32], height: usize) -> Option<(Vec<u32>, usize)> {
+/// columns of each compression's first four rows, which hold its 56 16-bit input halves. `values` is the table or its
+/// last `width` columns (at least the bus columns). None if it is not such a table: the table made again from the
+/// inputs must equal it on a sample of rows (every row with P3GPU_REBUILD_CHECK=1).
+fn b2_inputs(values: &[u32], width: usize, height: usize) -> Option<(Vec<u32>, usize)> {
     const W: usize = BLAKE2S_TABLE_WIDTH;
     const R: usize = BLAKE2S_TABLE_ROWS;
-    if values.len() != height * W || height < R {
+    if !(16..=W).contains(&width) || values.len() != height * width || height < R {
         return None;
     }
-    let row = |r: usize| &values[r * W..(r + 1) * W];
+    let row = |r: usize| &values[r * width..(r + 1) * width];
     let block_zero = |k: usize| (k * R..(k + 1) * R).all(|r| row(r).iter().all(|&x| x == 0));
     // The compressions come first, then zero rows: they end at the first block of zero rows.
     let (mut lo, mut hi) = (0usize, height / R);
@@ -1507,7 +1534,7 @@ fn b2_inputs(values: &[u32], height: usize) -> Option<(Vec<u32>, usize)> {
             for s in 0..16 {
                 if let Some(i) = half_at(p, s) {
                     use p3_field::PrimeField32;
-                    let v = from_word(r[W - 16 + s]).as_canonical_u32();
+                    let v = from_word(r[width - 16 + s]).as_canonical_u32();
                     if v > 0xffff {
                         return false;
                     }
@@ -1543,7 +1570,7 @@ fn b2_inputs(values: &[u32], height: usize) -> Option<(Vec<u32>, usize)> {
     let differs = rows.par_chunks(1024).any(|rs| {
         let mut out = vec![0u32; rs.len() * W];
         unsafe { p3g_b2_table_rows(inputs.as_ptr(), n_ops as u64, rs.as_ptr(), rs.len() as u64, one, r2, out.as_mut_ptr()) };
-        rs.iter().enumerate().any(|(i, &r)| out[i * W..(i + 1) * W] != *row(r as usize))
+        rs.iter().enumerate().any(|(i, &r)| out[(i + 1) * W - width..(i + 1) * W] != *row(r as usize))
     });
     if differs {
         if std::env::var_os("P3GPU_STATS").is_some() {
@@ -1595,7 +1622,7 @@ fn dev_commit_inner(
         .enumerate()
         .map(|(i, j)| {
             (j.width == BLAKE2S_TABLE_WIDTH && j.height >= min_rows && req.layers[0].matrices == [i])
-                .then(|| take_stood_in(j.values.as_ptr() as usize).or_else(|| b2_inputs(j.values, j.height)))
+                .then(|| take_stood_in(j.values.as_ptr() as usize).or_else(|| b2_inputs(j.values, j.width, j.height)))
                 .flatten()
         })
         .collect();
