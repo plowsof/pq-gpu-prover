@@ -805,6 +805,11 @@ fn tree_hook(t: &HookTypes, layers: &[HookLayer<'_>]) -> Option<Vec<Vec<u32>>> {
     Some(res)
 }
 
+/// Quotients over fewer words stay on the CPU (P3GPU_QUOTIENT_MIN_WORDS, default 0).
+fn quotient_min_words() -> usize {
+    std::env::var("P3GPU_QUOTIENT_MIN_WORDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0)
+}
+
 fn quotient_hook(req: &QuotientRequest<'_>) -> Option<Vec<u32>> {
     type EF = p3_field::extension::BinomialExtensionField<F, 8>;
     if CPU_ONLY.load(Ordering::Relaxed) {
@@ -828,6 +833,7 @@ fn quotient_hook(req: &QuotientRequest<'_>) -> Option<Vec<u32>> {
         || req.base_regs > nb
         || req.ext_regs > ne
         || req.rows * req.main_width.max(1) < MIN_WORDS.load(Ordering::SeqCst)
+        || req.rows * req.main_width.max(1) < quotient_min_words()
     {
         return None;
     }
