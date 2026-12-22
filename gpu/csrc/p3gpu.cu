@@ -1771,15 +1771,16 @@ struct Ext {
 // x_j = g * omega^bitrev(j, log_n)
 DEV u32 coset_point(u64 j, unsigned log_n, u32 g, u32 omega, u32 one) { return mmul(g, mpow(omega, bitrev(j, log_n), one)); }
 
-// weights[j] = x_j / (z - x_j), j < n
+// weights[j] = x_j / (z - x_j), j < n; x_j as coset_point, or g * omega^j with nat set
 struct BaryWeightsK {
     Ext E;
     u32 z[QD];
     u32 g, omega;
     unsigned log_n;
     u32* weights;
+    unsigned nat;
     DEV void operator()(u64 j) const {
-        u32 x = coset_point(j, log_n, g, omega, E.one);
+        u32 x = nat ? mmul(g, mpow(omega, j, E.one)) : coset_point(j, log_n, g, omega, E.one);
         u32 d[QD], di[QD];
         for (int i = 0; i < QD; i++) d[i] = z[i];
         d[0] = msub(d[0], x);
@@ -1841,6 +1842,7 @@ int p3g_bary(u32 si, const u32* m, u64 width, u64 n, u32 g, u32 omega, const u32
     wk.E = E;
     for (int i = 0; i < QD; i++) wk.z[i] = z[i];
     wk.g = g;
+    wk.nat = 0;
     wk.omega = omega;
     wk.log_n = log_n;
     wk.weights = weights;
@@ -2685,8 +2687,9 @@ static unsigned short* b2_dmap(Slot* c) {
 // cw, rows in bit-reversed order as p3g_lde makes them, on the device. The caller frees it. Null on failure. With
 // map set, the columns are those of map (laid out as g_cmap, on the device on a GPU) instead of the table's.
 // With in_place set the slice is made in the last block of the LDE's buffer, so that the LDE needs no second one.
+// With raw set it is the table itself, h rows in natural order (the trace domain), no LDE.
 static u32* b2_slice_lde(Slot* c, const B2Src* s, unsigned added, unsigned c0, unsigned cw,
-                         const unsigned short* map = 0, bool in_place = false) {
+                         const unsigned short* map = 0, bool in_place = false, bool raw = false) {
     const unsigned short* dmap = map ? map : b2_dmap(c);
     if (c->err) return 0;
     unsigned log_h = b2_log2(s->h);
@@ -2723,6 +2726,7 @@ static u32* b2_slice_lde(Slot* c, const B2Src* s, unsigned added, unsigned c0, u
         dfree(c, base ? base : d);
         return 0;
     }
+    if (raw) return d;
     u32 gb = added ? s->g_big : s->g_small;
     u32* out = lde_kernels(c, d, base, s->h, cw, log_h, added, s->shift, s->g_small, gb, s->one);  // frees d
     if (c->err) {
@@ -2866,9 +2870,10 @@ int p3g_b2_rows(u32 si, const B2Src* s, unsigned slice_cols, const u64* rows, u6
 
 // For the first h rows of the LDE (the table on the coset, bit-reversed), p3g_bary of every column at each of the
 // n_z points zs (QD words each): n_z * B2_WIDTH extension values into out (host), point by point. The weights
-// x_j / (z - x_j) are made once for each point, not again for each slice.
+// x_j / (z - x_j) are made once for each point, not again for each slice. With raw set the sums are over the table
+// itself, on the trace domain (x_j = omega^j, no LDE), which the caller scales to the coset's.
 int p3g_b2_bary(u32 si, const B2Src* s, unsigned slice_cols, u32 g, u32 omega, const u32* zs, u64 n_z,
-                const u32* frob, u32 w, u32* out) {
+                const u32* frob, u32 w, u32* out, u32 raw) {
     Slot* c = slot(si);
     c->err = 0;
     double t0 = now_s();
@@ -2885,7 +2890,8 @@ int p3g_b2_bary(u32 si, const B2Src* s, unsigned slice_cols, u32 g, u32 omega, c
         BaryWeightsK wk;
         wk.E = E;
         for (int i = 0; i < QD; i++) wk.z[i] = zs[p * QD + i];
-        wk.g = g;
+        wk.g = raw ? s->one : g;
+        wk.nat = raw ? 1 : 0;
         wk.omega = omega;
         wk.log_n = log_n;
         wk.weights = weights + p * n * QD;
@@ -2895,7 +2901,7 @@ int p3g_b2_bary(u32 si, const B2Src* s, unsigned slice_cols, u32 g, u32 omega, c
     u32* dout = (u32*)dalloc(c, (n_z ? n_z : 1) * W * QD * 4);
     for (unsigned c0 = 0; c0 < W && !c->err; c0 += sw) {
         unsigned cw = W - c0 < sw ? W - c0 : sw;
-        u32* m = b2_slice_lde(c, s, 0, c0, cw);
+        u32* m = b2_slice_lde(c, s, 0, c0, cw, 0, false, raw != 0);
         if (!m) break;
         for (u64 p = 0; p < n_z && !c->err; p++) {
             BaryPartialK pk = {m, cw, n, weights + p * n * QD, partial};
@@ -2917,25 +2923,31 @@ int p3g_b2_bary(u32 si, const B2Src* s, unsigned slice_cols, u32 g, u32 omega, c
 
 // For every row j of the LDE, sum over all B2_WIDTH columns i of alpha_pows[i] * row_j[i] (alpha_pows: host,
 // B2_WIDTH extension values): (h << added_bits) extension values, left on the device in *acc (freed by the caller
-// with p3g_free). Non-zero on failure.
-int p3g_b2_acc(u32 si, const B2Src* s, unsigned slice_cols, const u32* alpha_pows, u32** acc) {
+// with p3g_free). Non-zero on failure. With raw set the sums are made over the table itself (the trace domain) and
+// then extended, eight columns in place of the table's: the same values, as the sums are linear.
+int p3g_b2_acc(u32 si, const B2Src* s, unsigned slice_cols, const u32* alpha_pows, u32** acc, u32 raw) {
     Slot* c = slot(si);
     c->err = 0;
     *acc = 0;
     double t0 = now_s();
     unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
-    u64 big = s->h << s->added_bits;
+    u64 big = s->h << s->added_bits, n = raw ? s->h : big;
     u32* dap = (u32*)dalloc(c, (u64)W * QD * 4);
     h2d(c, dap, alpha_pows, (u64)W * QD * 4);
-    u32* a = (u32*)dalloc(c, big * QD * 4);
-    if (a) dzero(c, a, big * QD * 4);
+    u32* a = (u32*)dalloc(c, n * QD * 4);
+    if (a) dzero(c, a, n * QD * 4);
     for (unsigned c0 = 0; c0 < W && !c->err; c0 += sw) {
         unsigned cw = W - c0 < sw ? W - c0 : sw;
-        u32* m = b2_slice_lde(c, s, s->added_bits, c0, cw);
+        u32* m = b2_slice_lde(c, s, raw ? 0 : s->added_bits, c0, cw, 0, false, raw != 0);
         if (!m) break;
         AccRowsK k = {m, cw, dap + (u64)c0 * QD, a};
-        launch(c, k, big * QD);
+        launch(c, k, n * QD);
         dfree(c, m);
+    }
+    if (raw && !c->err && a) {
+        // the sums' eight columns extended as the table's are (lde_kernels frees a)
+        a = lde_kernels(c, a, 0, s->h, QD, b2_log2(s->h), s->added_bits, s->shift, s->g_small,
+                        s->added_bits ? s->g_big : s->g_small, s->one);
     }
     dsync(c);
     dfree(c, dap);
@@ -3256,6 +3268,7 @@ int p3g_bary_weights(u32 si, u64 n, u32 g, u32 omega, const u32* zs, u64 n_z, co
         wk.E = E;
         for (int i = 0; i < QD; i++) wk.z[i] = zs[p * QD + i];
         wk.g = g;
+        wk.nat = 0;
         wk.omega = omega;
         wk.log_n = b2_log2(n);
         wk.weights = d;

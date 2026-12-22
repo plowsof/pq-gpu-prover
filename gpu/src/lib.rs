@@ -93,9 +93,11 @@ extern "C" {
     fn p3g_b2_rows(slot: u32, s: *const B2Src, slice_cols: u32, rows: *const u64, n: u64, out: *mut u32) -> i32;
     fn p3g_b2_bary(
         slot: u32, s: *const B2Src, slice_cols: u32, g: u32, omega: u32, zs: *const u32, n_z: u64, frob: *const u32,
-        w: u32, out: *mut u32,
+        w: u32, out: *mut u32, raw: u32,
     ) -> i32;
-    fn p3g_b2_acc(slot: u32, s: *const B2Src, slice_cols: u32, alpha_pows: *const u32, acc: *mut *mut u32) -> i32;
+    fn p3g_b2_acc(
+        slot: u32, s: *const B2Src, slice_cols: u32, alpha_pows: *const u32, acc: *mut *mut u32, raw: u32,
+    ) -> i32;
     fn p3g_b2_download(slot: u32, s: *const B2Src, slice_cols: u32, out: *mut u32) -> i32;
     fn p3g_b2_stats(seconds: *mut f64, passes: *mut u64);
     fn p3g_reduce(
@@ -1364,6 +1366,13 @@ fn reserve(bytes: usize) -> bool {
 }
 
 
+/// Opening and row sums over a rebuilt table made from its LDE (P3GPU_B2_SUMS_ON_LDE set) rather than from the
+/// table on the trace domain.
+fn b2_on_lde() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("P3GPU_B2_SUMS_ON_LDE").is_some())
+}
+
 /// The Frobenius factors (3^((p-1)/8))^k, k = 0..7, for x^8 = 3.
 fn frob() -> [u32; 8] {
     let c = F::from_u32(3).exp_u64((0x7f000001u64 - 1) / 8);
@@ -1954,13 +1963,34 @@ fn dev_bary(req: &p3_fri::gpu_hook::BaryRequest<'_>) -> Option<Vec<u32>> {
         let g = SlotGuard::take();
         // the weights, one extension value a row for each point, and the sums
         let extra = 2 * s.h as usize * 32 + (s.h as usize / 1024 + 1) * REBUILD_COLS.load(Ordering::Relaxed) * 32;
+        let raw = !b2_on_lde();
         let ok = with_cols(pass_cols(&s, extra), |c| unsafe {
             p3g_b2_bary(
                 g.0, &s, c, req.g, req.omega, zs.as_ptr(), 2, fr.as_ptr(), word(F::from_u32(3)), out.as_mut_ptr(),
+                raw as u32,
             )
         } == 0);
         if !ok {
             return None;
+        }
+        if raw {
+            // Sums over the trace domain H to the coset gH's: for f of degree < n, f(z) = (z^n - 1)/n S_H and
+            // f(z) = (z^n - g^n)/(n g^n) S_gH, so S_gH = S_H g^n (z^n - 1)/(z^n - g^n).
+            use p3_field::{BasedVectorSpace, Field};
+            type EF = p3_field::extension::BinomialExtensionField<F, 8>;
+            let log_n = s.h.trailing_zeros() as usize;
+            let gn = EF::from(from_word(req.g).exp_power_of_2(log_n));
+            for (p, chunk) in out.chunks_exact_mut(w * 8).enumerate() {
+                let z = EF::from_basis_coefficients_fn(|i| from_word(zs[p * 8 + i]));
+                let zn = z.exp_power_of_2(log_n);
+                let k = gn * (zn - EF::ONE) * (zn - gn).inverse();
+                for v in chunk.chunks_exact_mut(8) {
+                    let y = EF::from_basis_coefficients_fn(|i| from_word(v[i])) * k;
+                    for (o, c) in v.iter_mut().zip(y.as_basis_coefficients_slice()) {
+                        *o = word(*c);
+                    }
+                }
+            }
         }
         let second = out.split_off(w * 8);
         BARY_NEXT.lock().unwrap().push((req.handle, req.mat, z2, second));
@@ -2092,7 +2122,7 @@ fn dev_reduce(req: &p3_fri::gpu_hook::ReduceRequest<'_>) -> Option<Vec<u32>> {
             let mut acc: *mut u32 = std::ptr::null_mut();
             let ok = match (s, host_acc) {
                 (Some(s), _) => with_cols(pass_cols(s, req.height * 32), |c| unsafe {
-                    p3g_b2_acc(g.0, s, c, req.alpha_pows.as_ptr(), &mut acc)
+                    p3g_b2_acc(g.0, s, c, req.alpha_pows.as_ptr(), &mut acc, b2_on_lde() as u32 ^ 1)
                 } == 0),
                 (None, Some(a)) => {
                     acc = unsafe { p3g_upload(g.0, a.as_ptr(), a.len() as u64) };
