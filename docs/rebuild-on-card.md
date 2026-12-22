@@ -79,6 +79,25 @@ extended: they can stay stored, on the card or in host memory, as they are now.
 6. **Measure** a 42-transfer leaf and the 160-transfer block on the same box type, CPU against GPU, and update the
    README charts.
 
+## Results so far
+
+**Step 1, done (22 December 2026).** The BLAKE2s table's compiled constraint program (`P3GPU_GROUPS=1`, branch
+`groups`): 2,747 constraints over all 1,968 columns. 1,960 read one column, 536 read two, the widest 49. Grouped
+greedily into sets of at most 64 columns: 80 groups, 4,432 columns rebuilt in all, an overlap of 2.25 (32: 3.67,
+128: 2.60, 256: 2.49). Under 3: go.
+
+**Step 2, done (22 December 2026, RTX 3090 + EPYC 7443).** `examples/rebuild` (`blake2s_table_rebuild_commit`):
+
+| table | slices | rebuilt commit | of which: building, extending, hashing | check |
+|---|---|---|---|---|
+| 2^20 x 1968, blowup 2 | 128 columns | 0.370 s | 0.08, 0.25, 0.04 s | root equal to the whole extension on the card (0.284 s) |
+| 2^23 x 1968, blowup 2 | 128 columns | 4.25 s | 0.61, 3.32, 0.32 s | root equal to Plonky3's CPU commit (67.3 s) |
+| 2^23 x 1968, blowup 2 | 64 columns | 4.71 s | 1.16, 3.24, 0.32 s | same root |
+
+Under 5 s: go. It is about twice the estimate: each slice is extended by the general NTT path (about 8 billion cells a
+second), not the fused kernels the whole-table path uses at 2^20 (16.6 billion). Every step after this one rebuilds the
+table at least once, so a faster slice extension pays several times over.
+
 ## What it could give (*estimate*)
 
 | | today (*measured*) | with rebuilding (*estimate*) |
