@@ -2514,89 +2514,311 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
 #endif
 }
 
-// The leaf digests of the BLAKE2s table's LDE without the LDE ever being whole anywhere: column slices of
-// slice_cols columns (a multiple of 16) are each built from the inputs on the card, extended, absorbed into every
-// row's BLAKE2s state, and dropped. The digests are left for the next p3g_tree of this slot, as p3g_give_leaves
-// does. The card holds the inputs, one slice with its extension, and 32 bytes for each row of the extension; the
-// host holds nothing. Non-zero on failure.
-int p3g_b2_rebuild_leaves(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_bits, u32 shift, u32 g_small,
-                          u32 g_big, u32 one, u32 r2, unsigned slice_cols) {
-    Slot* c = slot(si);
-    c->err = 0;
-#ifdef __CUDACC__
+// ---- the BLAKE2s table rebuilt from its inputs, a column slice at a time (docs/rebuild-on-card.md) ----
+//
+// A prover's table that is never stored: every pass below builds column slices of it from the compression inputs
+// (on the device), extends each slice, uses it, and drops it. The card holds the inputs, one slice and its
+// extension, and what the pass produces.
+
+// The table's source: din, the n_ops compressions' inputs (28 words each, device), at h rows, extended to
+// h << added_bits rows with the coset shift and the generators of the subgroups of size h and h << added_bits.
+struct B2Src {
+    const u32* din;
+    u64 n_ops, h;
+    u32 added_bits, shift, g_small, g_big, one, r2;
+};
+
+static unsigned b2_log2(u64 x) {
+    unsigned r = 0;
+    while ((1ull << r) < x) r++;
+    return r;
+}
+
+static unsigned short* b2_dmap(Slot* c) {
     static std::once_flag once;
     std::call_once(once, b2_cmap_build);
+#ifdef __CUDACC__
     static unsigned short* dmap = 0;
     static std::mutex mu;
-    {
-        std::lock_guard<std::mutex> g(mu);
-        if (!dmap) {
-            if (cudaMalloc(&dmap, sizeof(g_cmap)) != cudaSuccess) { cudaGetLastError(); return 1; }
+    std::lock_guard<std::mutex> g(mu);
+    if (!dmap) {
+        if (cudaMalloc(&dmap, sizeof(g_cmap)) != cudaSuccess) {
+            cudaGetLastError();
+            dmap = 0;
+            c->err = 1;
+        } else {
             cudaMemcpy(dmap, g_cmap, sizeof(g_cmap), cudaMemcpyHostToDevice);
         }
     }
-    static const int prof = getenv("P3GPU_PROFILE") != 0;
-    unsigned log_h = ilog2(h);
-    u64 rows = n_ops * B2_ROWS, big = h << added_bits;
-    if (rows > h || log_h < 1) return 1;
-    const unsigned W = B2_WIDTH;
-    slice_cols = slice_cols / 16 * 16;
-    if (slice_cols == 0 || slice_cols > W) slice_cols = W;
-    double t0 = now_s(), t_table = 0, t_lde = 0, t_absorb = 0;
-    u32* din = (u32*)dalloc(c, (n_ops ? n_ops : 1) * 28 * 4);
-    h2d_direct(c, din, inputs, n_ops * 28 * 4);
-    u32* st = (u32*)dalloc(c, big * TD * 4);
-    for (unsigned c0 = 0; c0 < W && !c->err; c0 += slice_cols) {
-        unsigned cw = W - c0 < slice_cols ? W - c0 : slice_cols;
-        if (prof) dsync(c);
-        double a = prof ? now_s() : 0;
-        u32* d = (u32*)dalloc(c, h * cw * 4);
-        if (!d) break;
-        if (h > rows) dzero(c, d + rows * cw, (h - rows) * cw * 4);
-        if (rows && !c->err) {
-            b2_trace_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, c->s>>>(din, rows, d, dmap, one, r2, c0, cw);
-            if (cudaGetLastError() != cudaSuccess) c->err = 1;
-        }
-        if (prof) dsync(c);
-        double b = prof ? now_s() : 0;
-        u32* dbig = lde_kernels(c, d, 0, h, cw, log_h, added_bits, shift, g_small, g_big, one);  // frees d
-        double e = prof ? now_s() : 0;
-        if (!c->err && dbig) {
-            if (cw % 4 == 0 && ((uintptr_t)dbig & 15) == 0) {
-                absorb_staged_kernel<<<(unsigned)((big + LEAF_ROWS - 1) / LEAF_ROWS), LEAF_ROWS, 0, c->s>>>(dbig, cw, big,
-                                                                                                           c0, W, st);
-                if (cudaGetLastError() != cudaSuccess) c->err = 1;
-            } else {
-                AbsorbK k = {dbig, cw, c0, W, st};
-                launch(c, k, big);
-            }
-        }
-        dfree(c, dbig);
-        if (prof) {
-            dsync(c);
-            double f = now_s();
-            t_table += b - a;
-            t_lde += e - b;
-            t_absorb += f - e;
+    return dmap;
+#else
+    (void)c;
+    return &g_cmap[0][0];
+#endif
+}
+
+// Columns c0 .. c0 + cw of the table's LDE with blowup 2^added (added is 0 or s->added_bits): (h << added) rows by
+// cw, rows in bit-reversed order as p3g_lde makes them, on the device. The caller frees it. Null on failure.
+static u32* b2_slice_lde(Slot* c, const B2Src* s, unsigned added, unsigned c0, unsigned cw) {
+    unsigned short* dmap = b2_dmap(c);
+    if (c->err) return 0;
+    unsigned log_h = b2_log2(s->h);
+    u64 rows = s->n_ops * B2_ROWS;
+    u32* d = (u32*)dalloc(c, s->h * cw * 4);
+    if (!d) return 0;
+    if (s->h > rows) dzero(c, d + rows * cw, (s->h - rows) * cw * 4);
+#ifdef __CUDACC__
+    if (rows && !c->err) {
+        b2_trace_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, c->s>>>(s->din, rows, d, dmap, s->one, s->r2, c0, cw);
+        if (cudaGetLastError() != cudaSuccess) c->err = 1;
+    }
+#else
+    {
+        u32 img[B2_IMG];
+        for (u64 r = 0; r < rows; r++) {
+            u64 op = r / B2_ROWS;
+            unsigned p = (unsigned)(r % B2_ROWS);
+            b2_image(s->din + op * 28, p, img);
+            for (unsigned col = 0; col < cw; col++) d[r * cw + col] = b2_cell(dmap[p * B2_WIDTH + c0 + col], img, s->one, s->r2);
         }
     }
-    dfree(c, din);
+#endif
+    if (c->err) {
+        dfree(c, d);
+        return 0;
+    }
+    u32 gb = added ? s->g_big : s->g_small;
+    u32* big = lde_kernels(c, d, 0, s->h, cw, log_h, added, s->shift, s->g_small, gb, s->one);  // frees d
+    if (c->err) {
+        dfree(c, big);
+        return 0;
+    }
+    return big;
+}
+
+static unsigned b2_slice_width(unsigned slice_cols) {
+    slice_cols = slice_cols / 16 * 16;
+    return slice_cols == 0 || slice_cols > B2_WIDTH ? B2_WIDTH : slice_cols;
+}
+
+static double g_b2_seconds = 0;
+static u64 g_b2_passes = 0;
+static std::mutex g_b2_mu;
+static void b2_note(const char* what, const B2Src* s, unsigned cw, double t0) {
+    double t = now_s() - t0;
+    {
+        std::lock_guard<std::mutex> g(g_b2_mu);
+        g_b2_seconds += t;
+        g_b2_passes++;
+    }
+    if (getenv("P3GPU_PROFILE") || getenv("P3GPU_STATS"))
+        fprintf(stderr, "rebuilt BLAKE2s table 2^%u x %u, %u-column slices, %s: %.3f s\n", b2_log2(s->h << s->added_bits),
+                B2_WIDTH, cw, what, t);
+}
+
+struct GatherRowsK {
+    const u32* m;
+    u64 cw;
+    const u64* rows;
+    u32* out;
+    u64 W, c0;
+    DEV void operator()(u64 i) const {
+        u64 r = i / cw, col = i - r * cw;
+        out[r * W + c0 + col] = m[rows[r] * cw + col];
+    }
+};
+
+// acc[j] += sum over the slice's columns c of ap[c] * m[j][c], ap: cw extension values (QD words each).
+struct AccRowsK {
+    const u32* m;
+    u64 cw;
+    const u32* ap;
+    u32* acc;
+    DEV void operator()(u64 j) const {
+        u32 a[QD];
+        for (int k = 0; k < QD; k++) a[k] = acc[j * QD + k];
+        const u32* row = m + j * cw;
+        for (u64 c = 0; c < cw; c++) {
+            u32 f = row[c];
+            for (int k = 0; k < QD; k++) a[k] = madd(a[k], mmul(ap[c * QD + k], f));
+        }
+        for (int k = 0; k < QD; k++) acc[j * QD + k] = a[k];
+    }
+};
+
+extern "C" {
+// Rows `rows` (n of them) of the table itself, not extended, made on the CPU from the inputs (host): n * B2_WIDTH
+// words into out. To check a prover's table against its inputs.
+void p3g_b2_table_rows(const u32* inputs, u64 n_ops, const u64* rows, u64 n, u32 one, u32 r2, u32* out) {
+    static std::once_flag once;
+    std::call_once(once, b2_cmap_build);
+    u32 img[B2_IMG];
+    for (u64 i = 0; i < n; i++) {
+        u64 r = rows[i];
+        u32* o = out + i * B2_WIDTH;
+        if (r >= n_ops * B2_ROWS) {
+            memset(o, 0, B2_WIDTH * 4);
+            continue;
+        }
+        u64 op = r / B2_ROWS;
+        unsigned p = (unsigned)(r % B2_ROWS);
+        b2_image(inputs + op * 28, p, img);
+        for (unsigned col = 0; col < B2_WIDTH; col++) o[col] = b2_cell(g_cmap[p][col], img, one, r2);
+    }
+}
+
+// The leaf digests of the LDE: every slice absorbed into each row's BLAKE2s state, left for the slot's next
+// p3g_tree as p3g_give_leaves does. Non-zero on failure.
+int p3g_b2_leaves(u32 si, const B2Src* s, unsigned slice_cols) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
+    u64 big = s->h << s->added_bits;
+    u32* st = (u32*)dalloc(c, big * TD * 4);
+    for (unsigned c0 = 0; c0 < W && !c->err; c0 += sw) {
+        unsigned cw = W - c0 < sw ? W - c0 : sw;
+        u32* m = b2_slice_lde(c, s, s->added_bits, c0, cw);
+        if (!m) break;
+#ifdef __CUDACC__
+        if (cw % 4 == 0 && ((uintptr_t)m & 15) == 0) {
+            absorb_staged_kernel<<<(unsigned)((big + LEAF_ROWS - 1) / LEAF_ROWS), LEAF_ROWS, 0, c->s>>>(m, cw, big, c0,
+                                                                                                       W, st);
+            if (cudaGetLastError() != cudaSuccess) c->err = 1;
+        } else
+#endif
+        {
+            AbsorbK k = {m, cw, c0, W, st};
+            launch(c, k, big);
+        }
+        dfree(c, m);
+    }
     dsync(c);
-    if (prof)
-        fprintf(stderr, "p3gpu blake2s rebuild leaves 2^%u x %u, %u-column slices: table %.3f s, extension %.3f s, "
-                        "absorb %.3f s, %.3f s in all\n", log_h + added_bits, W, slice_cols, t_table, t_lde, t_absorb,
-                now_s() - t0);
     if (c->err) {
         dfree(c, st);
         dsync(c);
         return 1;
     }
     c->leaves = st;
+    b2_note("leaves", s, sw, t0);
     return 0;
-#else
-    (void)inputs; (void)n_ops; (void)h; (void)added_bits; (void)shift; (void)g_small; (void)g_big; (void)one;
-    (void)r2; (void)slice_cols;
-    return 1;
-#endif
+}
+
+// Rows `rows` (n of them, host) of the LDE, all B2_WIDTH columns: n * B2_WIDTH words into out (host).
+int p3g_b2_rows(u32 si, const B2Src* s, unsigned slice_cols, const u64* rows, u64 n, u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
+    u64* drows = (u64*)dalloc(c, (n ? n : 1) * 8);
+    h2d(c, drows, rows, n * 8);
+    u32* dout = (u32*)dalloc(c, (n ? n : 1) * W * 4);
+    for (unsigned c0 = 0; c0 < W && !c->err && n; c0 += sw) {
+        unsigned cw = W - c0 < sw ? W - c0 : sw;
+        u32* m = b2_slice_lde(c, s, s->added_bits, c0, cw);
+        if (!m) break;
+        GatherRowsK k = {m, cw, drows, dout, W, c0};
+        launch(c, k, n * cw);
+        dfree(c, m);
+    }
+    if (!c->err) d2h(c, out, dout, n * W * 4);
+    dsync(c);
+    dfree(c, drows);
+    dfree(c, dout);
+    if (!c->err) b2_note("rows", s, sw, t0);
+    return c->err;
+}
+
+// For the first h rows of the LDE (the table on the coset, bit-reversed), p3g_bary of every column at each of the
+// n_z points zs (QD words each): n_z * B2_WIDTH extension values into out (host), point by point.
+int p3g_b2_bary(u32 si, const B2Src* s, unsigned slice_cols, u32 g, u32 omega, const u32* zs, u64 n_z,
+                const u32* frob, u32 w, u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
+    u32* part = (u32*)malloc((size_t)sw * QD * 4);
+    int err = 0;
+    for (unsigned c0 = 0; c0 < W && !err; c0 += sw) {
+        unsigned cw = W - c0 < sw ? W - c0 : sw;
+        u32* m = b2_slice_lde(c, s, 0, c0, cw);
+        if (!m) { err = 1; break; }
+        for (u64 p = 0; p < n_z && !err; p++) {
+            // p3g_bary waits for its result, so m is still ours after it
+            err = p3g_bary(si, m, cw, s->h, g, omega, zs + p * QD, frob, w, s->one, part);
+            if (!err) memcpy(out + (p * W + c0) * QD, part, (size_t)cw * QD * 4);
+        }
+        dfree(c, m);
+        dsync(c);
+    }
+    free(part);
+    if (!err && !c->err) b2_note("opening sums", s, sw, t0);
+    return err || c->err;
+}
+
+// For every row j of the LDE, sum over all B2_WIDTH columns i of alpha_pows[i] * row_j[i] (alpha_pows: host,
+// B2_WIDTH extension values): (h << added_bits) extension values, left on the device in *acc (freed by the caller
+// with p3g_free). Non-zero on failure.
+int p3g_b2_acc(u32 si, const B2Src* s, unsigned slice_cols, const u32* alpha_pows, u32** acc) {
+    Slot* c = slot(si);
+    c->err = 0;
+    *acc = 0;
+    double t0 = now_s();
+    unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
+    u64 big = s->h << s->added_bits;
+    u32* dap = (u32*)dalloc(c, (u64)W * QD * 4);
+    h2d(c, dap, alpha_pows, (u64)W * QD * 4);
+    u32* a = (u32*)dalloc(c, big * QD * 4);
+    if (a) dzero(c, a, big * QD * 4);
+    for (unsigned c0 = 0; c0 < W && !c->err; c0 += sw) {
+        unsigned cw = W - c0 < sw ? W - c0 : sw;
+        u32* m = b2_slice_lde(c, s, s->added_bits, c0, cw);
+        if (!m) break;
+        AccRowsK k = {m, cw, dap + (u64)c0 * QD, a};
+        launch(c, k, big);
+        dfree(c, m);
+    }
+    dsync(c);
+    dfree(c, dap);
+    if (c->err) {
+        dfree(c, a);
+        dsync(c);
+        return 1;
+    }
+    *acc = a;
+    b2_note("row sums for the reduction", s, sw, t0);
+    return 0;
+}
+
+// The whole LDE, (h << added_bits) * B2_WIDTH words, into out (host). Only for small tables (tests).
+int p3g_b2_download(u32 si, const B2Src* s, unsigned slice_cols, u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
+    u64 big = s->h << s->added_bits;
+    u32* tmp = (u32*)malloc(big * sw * 4);
+    if (!tmp) return 1;
+    for (unsigned c0 = 0; c0 < W && !c->err; c0 += sw) {
+        unsigned cw = W - c0 < sw ? W - c0 : sw;
+        u32* m = b2_slice_lde(c, s, s->added_bits, c0, cw);
+        if (!m) break;
+        d2h(c, tmp, m, big * cw * 4);
+        dsync(c);
+        dfree(c, m);
+        if (c->err) break;
+        for (u64 r = 0; r < big; r++) memcpy(out + r * W + c0, tmp + r * cw, (size_t)cw * 4);
+    }
+    dsync(c);
+    free(tmp);
+    if (!c->err) b2_note("download", s, sw, t0);
+    return c->err;
+}
+
+// Seconds spent in the passes above and how many ran, since the start.
+void p3g_b2_stats(double* seconds, u64* passes) {
+    std::lock_guard<std::mutex> g(g_b2_mu);
+    *seconds = g_b2_seconds;
+    *passes = g_b2_passes;
 }
 }

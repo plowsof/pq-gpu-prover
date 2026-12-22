@@ -88,15 +88,40 @@ extern "C" {
         slot: u32, inputs: *const u32, n_ops: u64, h: u64, added_bits: u32, shift: u32, g_small: u32, g_big: u32,
         one: u32, r2: u32, slice_cols: u32, dev_out: *mut *mut u32,
     ) -> i32;
-    fn p3g_b2_rebuild_leaves(
-        slot: u32, inputs: *const u32, n_ops: u64, h: u64, added_bits: u32, shift: u32, g_small: u32, g_big: u32,
-        one: u32, r2: u32, slice_cols: u32,
+    fn p3g_b2_table_rows(inputs: *const u32, n_ops: u64, rows: *const u64, n: u64, one: u32, r2: u32, out: *mut u32);
+    fn p3g_b2_leaves(slot: u32, s: *const B2Src, slice_cols: u32) -> i32;
+    fn p3g_b2_rows(slot: u32, s: *const B2Src, slice_cols: u32, rows: *const u64, n: u64, out: *mut u32) -> i32;
+    fn p3g_b2_bary(
+        slot: u32, s: *const B2Src, slice_cols: u32, g: u32, omega: u32, zs: *const u32, n_z: u64, frob: *const u32,
+        w: u32, out: *mut u32,
     ) -> i32;
+    fn p3g_b2_acc(slot: u32, s: *const B2Src, slice_cols: u32, alpha_pows: *const u32, acc: *mut *mut u32) -> i32;
+    fn p3g_b2_download(slot: u32, s: *const B2Src, slice_cols: u32, out: *mut u32) -> i32;
+    fn p3g_b2_stats(seconds: *mut f64, passes: *mut u64);
     fn p3g_reduce(
         slot: u32, h: u64, g: u32, omega: u32, points: *const u32, n_points: u64, alpha_pows: *const u32,
         n_alpha: u64, terms: *const Term, n_terms: u64, frob: *const u32, w: u32, one: u32, out: *mut *const u32,
     ) -> i32;
 }
+
+/// A BLAKE2s table rebuilt from its compression inputs whenever it is read (csrc/p3gpu.cu, B2Src): din holds the
+/// inputs on the device, 28 words a compression.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct B2Src {
+    din: *const u32,
+    n_ops: u64,
+    h: u64,
+    added_bits: u32,
+    shift: u32,
+    g_small: u32,
+    g_big: u32,
+    one: u32,
+    r2: u32,
+}
+// din is a device address, used only through the C code, from any thread.
+unsafe impl Send for B2Src {}
+unsafe impl Sync for B2Src {}
 
 /// One term of a reduced opening (csrc/p3gpu.cu, Term).
 #[repr(C)]
@@ -1194,6 +1219,18 @@ struct DevMat {
     ptr: usize,
     height: usize,
     width: usize,
+    /// A BLAKE2s table kept as its inputs only, rebuilt when read (ptr is then 0).
+    rebuilt: Option<B2Src>,
+}
+
+impl DevMat {
+    /// Bytes it holds on the device.
+    fn bytes(&self) -> usize {
+        match &self.rebuilt {
+            Some(s) => s.n_ops as usize * 28 * 4,
+            None => self.height * self.width * 4,
+        }
+    }
 }
 
 /// A tree kept on the device: its LDEs, and its digest layers (address, digests).
@@ -1236,6 +1273,11 @@ fn mat_ptr(handle: u64, mat: usize) -> Option<(usize, usize, usize)> {
     with_reg(|r| r.get(&handle).and_then(|t| t.mats.get(mat)).map(|m| (m.ptr, m.height, m.width)))
 }
 
+/// The source of a matrix kept as a rebuilt BLAKE2s table, if it is one.
+fn mat_src(handle: u64, mat: usize) -> Option<B2Src> {
+    with_reg(|r| r.get(&handle).and_then(|t| t.mats.get(mat)).and_then(|m| m.rebuilt))
+}
+
 fn reserve(bytes: usize) -> bool {
     let max = RESIDENT_MAX.load(Ordering::Relaxed);
     let mut cur = RESIDENT.load(Ordering::Relaxed);
@@ -1260,6 +1302,131 @@ fn frob() -> [u32; 8] {
     core::array::from_fn(|k| word(c.exp_u64(k as u64)))
 }
 
+// ---- the BLAKE2s table kept as its inputs and rebuilt when read (docs/rebuild-on-card.md) ----
+
+/// Tables of at least this many rows are rebuilt (enable_rebuild); usize::MAX: none.
+static REBUILD_MIN_ROWS: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Columns a slice (P3GPU_REBUILD_COLS, a multiple of 16).
+static REBUILD_COLS: AtomicUsize = AtomicUsize::new(128);
+static REBUILT_COMMITS: AtomicUsize = AtomicUsize::new(0);
+/// Opening sums made for the next row's point along with the one asked for: (handle, matrix, point, sums).
+static BARY_NEXT: Mutex<Vec<(u64, usize, Vec<u32>, Vec<u32>)>> = Mutex::new(Vec::new());
+
+/// With [`enable_resident`]: commit each BLAKE2s table of at least `min_rows` rows (as
+/// Blake2sCompressAir::trace_to_matrix makes it, alone in its tree's leaf layer) as its compression inputs only,
+/// and rebuild it on the device, a column slice at a time, whenever the prover reads it. The proof does not change.
+/// P3GPU_REBUILD_COLS sets the slice width (default 128).
+pub fn enable_rebuild(min_rows: usize) {
+    if let Some(c) = std::env::var("P3GPU_REBUILD_COLS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        REBUILD_COLS.store(c, Ordering::SeqCst);
+    }
+    REBUILD_MIN_ROWS.store(min_rows, Ordering::SeqCst);
+}
+
+/// Commits made with a rebuilt table, the passes that rebuilt it, and their seconds.
+pub fn rebuild_stats() -> (usize, u64, f64) {
+    let (mut secs, mut passes) = (0.0, 0u64);
+    unsafe { p3g_b2_stats(&mut secs, &mut passes) };
+    (REBUILT_COMMITS.load(Ordering::Relaxed), passes, secs)
+}
+
+fn rebuild_cols() -> u32 {
+    REBUILD_COLS.load(Ordering::Relaxed) as u32
+}
+
+fn from_word(x: u32) -> F {
+    // KoalaBear is one u32 in Montgomery form.
+    unsafe { transmute_copy::<u32, F>(&x) }
+}
+
+/// The compression inputs of a prover's BLAKE2s table (p3-circuit-prover's Blake2sCompressAir::trace_to_matrix:
+/// BLAKE2S_TABLE_ROWS rows a compression, then zero rows), and how many compressions, read back from the 16 bus
+/// columns of each compression's first four rows, which hold its 56 16-bit input halves. None if `values` is not
+/// such a table: the table made again from the inputs must equal it on a sample of rows (every row with
+/// P3GPU_REBUILD_CHECK=1).
+fn b2_inputs(values: &[u32], height: usize) -> Option<(Vec<u32>, usize)> {
+    const W: usize = BLAKE2S_TABLE_WIDTH;
+    const R: usize = BLAKE2S_TABLE_ROWS;
+    if values.len() != height * W || height < R {
+        return None;
+    }
+    let row = |r: usize| &values[r * W..(r + 1) * W];
+    let block_zero = |k: usize| (k * R..(k + 1) * R).all(|r| row(r).iter().all(|&x| x == 0));
+    // The compressions come first, then zero rows: they end at the first block of zero rows.
+    let (mut lo, mut hi) = (0usize, height / R);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if block_zero(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let n_ops = lo;
+    // the input half in bus column s of a compression's row p (csrc/p3gpu.cu, b2_cmap_build)
+    let half_at = |p: usize, s: usize| -> Option<usize> {
+        match p {
+            0 => Some(if s < 8 { 48 + s } else { s - 8 }),
+            1 => Some(8 + s),
+            2 => Some(if s < 8 { 24 + s } else { 32 + s - 8 }),
+            3 if s < 8 => Some(40 + s),
+            _ => None,
+        }
+    };
+    let mut inputs = vec![0u32; n_ops * 28];
+    let ok = inputs.par_chunks_mut(28).enumerate().all(|(k, inp)| {
+        for p in 0..4 {
+            let r = row(k * R + p);
+            for s in 0..16 {
+                if let Some(i) = half_at(p, s) {
+                    use p3_field::PrimeField32;
+                    let v = from_word(r[W - 16 + s]).as_canonical_u32();
+                    if v > 0xffff {
+                        return false;
+                    }
+                    inp[i / 2] |= v << (16 * (i % 2));
+                }
+            }
+        }
+        true
+    });
+    if !ok {
+        return None;
+    }
+    let rows: Vec<u64> = if std::env::var_os("P3GPU_REBUILD_CHECK").is_some() {
+        (0..height as u64).collect()
+    } else {
+        // the first and last compressions, the first zero rows, the last row, and 4096 rows spread over the table
+        let end = n_ops * R;
+        let mut v: Vec<u64> = (0..(2 * R).min(height))
+            .chain(end.saturating_sub(2 * R)..(end + 2 * R).min(height))
+            .chain([height - 1])
+            .map(|r| r as u64)
+            .collect();
+        let mut x = 0x9e37_79b9u64;
+        for _ in 0..4096 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.push(x % height as u64);
+        }
+        v
+    };
+    let (one, r2) = (word(F::ONE), mont_r2());
+    let differs = rows.par_chunks(1024).any(|rs| {
+        let mut out = vec![0u32; rs.len() * W];
+        unsafe { p3g_b2_table_rows(inputs.as_ptr(), n_ops as u64, rs.as_ptr(), rs.len() as u64, one, r2, out.as_mut_ptr()) };
+        rs.iter().enumerate().any(|(i, &r)| out[i * W..(i + 1) * W] != *row(r as usize))
+    });
+    if differs {
+        if std::env::var_os("P3GPU_STATS").is_some() {
+            eprintln!("pq-gpu-prover: a 2^{} x {W} matrix is not a BLAKE2s table made from its bus columns", height.trailing_zeros());
+        }
+        return None;
+    }
+    Some((inputs, n_ops))
+}
+
 fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p3_merkle_tree::device::DeviceCommitted> {
     let t = req.types;
     if t.field != type_name::<F>()
@@ -1276,7 +1443,28 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
     if !device_allowed() {
         return None;
     }
-    let bytes: usize = req.jobs.iter().map(|j| (j.height << j.added_bits) * j.width * 4).sum();
+    // BLAKE2s tables kept as their inputs: each must be alone in the leaf layer, whose digests are made from it.
+    // (Found before taking a slot: rayon must not run while one is held.)
+    let min_rows = REBUILD_MIN_ROWS.load(Ordering::Relaxed);
+    let rebuild: Vec<Option<(Vec<u32>, usize)>> = req
+        .jobs
+        .iter()
+        .enumerate()
+        .map(|(i, j)| {
+            (j.width == BLAKE2S_TABLE_WIDTH && j.height >= min_rows && req.layers[0].matrices == [i])
+                .then(|| b2_inputs(j.values, j.height))
+                .flatten()
+        })
+        .collect();
+    let bytes: usize = req
+        .jobs
+        .iter()
+        .zip(&rebuild)
+        .map(|(j, rb)| match rb {
+            Some((inputs, _)) => inputs.len() * 4,
+            None => (j.height << j.added_bits) * j.width * 4,
+        })
+        .sum();
     if !reserve(bytes) {
         DEV_DECLINED.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -1286,15 +1474,39 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
     add(&T_WAIT, t0);
     let t0 = std::time::Instant::now();
     let mut devs: Vec<*mut u32> = Vec::with_capacity(req.jobs.len());
-    let fail = |devs: &[*mut u32]| {
+    let mut srcs: Vec<Option<B2Src>> = Vec::with_capacity(req.jobs.len());
+    let fail = |devs: &[*mut u32], srcs: &[Option<B2Src>]| {
         for &d in devs {
             unsafe { p3g_free(g.0, d) };
+        }
+        for s in srcs.iter().flatten() {
+            unsafe { p3g_free(g.0, s.din as *mut u32) };
         }
         RESIDENT.fetch_sub(bytes, Ordering::SeqCst);
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
         None
     };
-    for j in req.jobs {
+    for (j, rb) in req.jobs.iter().zip(&rebuild) {
+        if let Some((inputs, n_ops)) = rb {
+            let din = unsafe { p3g_upload(g.0, inputs.as_ptr(), inputs.len() as u64) };
+            if din.is_null() {
+                return fail(&devs, &srcs);
+            }
+            devs.push(std::ptr::null_mut());
+            srcs.push(Some(B2Src {
+                din,
+                n_ops: *n_ops as u64,
+                h: j.height as u64,
+                added_bits: j.added_bits as u32,
+                shift: j.shift,
+                g_small: j.g_small,
+                g_big: j.g_big,
+                one: word(F::ONE),
+                r2: mont_r2(),
+            }));
+            continue;
+        }
+        srcs.push(None);
         let mut dev: *mut u32 = std::ptr::null_mut();
         let rc = unsafe {
             p3g_lde(
@@ -1303,9 +1515,15 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
             )
         };
         if rc != 0 || dev.is_null() {
-            return fail(&devs);
+            return fail(&devs, &srcs);
         }
         devs.push(dev);
+    }
+    // The leaf layer's digests of a rebuilt table, which the tree below takes as given.
+    if let Some(s) = req.layers[0].matrices.first().and_then(|&m| srcs[m]) {
+        if unsafe { p3g_b2_leaves(g.0, &s, rebuild_cols()) } != 0 {
+            return fail(&devs, &srcs);
+        }
     }
     add(&T_LDE, t0);
     let t1 = std::time::Instant::now();
@@ -1330,7 +1548,7 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
         )
     };
     if rc != 0 || buf.is_null() {
-        return fail(&devs);
+        return fail(&devs, &srcs);
     }
     // The short layers, copied back; the rest left empty on the host and read from the device when opened.
     let mut layers = Vec::with_capacity(padded.len());
@@ -1352,41 +1570,84 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
         .jobs
         .iter()
         .zip(&devs)
-        .map(|(j, &d)| DevMat { ptr: d as usize, height: j.height << j.added_bits, width: j.width })
+        .zip(&srcs)
+        .map(|((j, &d), s)| DevMat { ptr: d as usize, height: j.height << j.added_bits, width: j.width, rebuilt: *s })
         .collect();
     let tree_layers = dev_layers.iter().zip(&padded).map(|(&p, &n)| (p as usize, n as usize)).collect();
     with_reg(|r| r.insert(handle, DevTree { mats, layers: tree_layers }));
     DEV_COMMITS.fetch_add(1, Ordering::Relaxed);
+    if srcs.iter().any(|s| s.is_some()) {
+        REBUILT_COMMITS.fetch_add(1, Ordering::Relaxed);
+    }
     Some(p3_merkle_tree::device::DeviceCommitted { handle, layers })
 }
 
 fn dev_rows(handle: u64, req: &[(usize, usize)], out: &mut [u32]) -> bool {
-    let Some((addrs, lens)) = with_reg(|r| {
+    // Rows of matrices on the device are gathered; rows of a rebuilt table come from one pass over it.
+    struct Plan {
+        addrs: Vec<u64>,
+        lens: Vec<u64>,
+        offs: Vec<usize>,
+        rebuilt: Vec<(B2Src, Vec<u64>, Vec<usize>)>,
+        total: usize,
+    }
+    let Some(p) = with_reg(|r| {
         let mats = &r.get(&handle)?.mats;
-        let mut addrs = Vec::with_capacity(req.len());
-        let mut lens = Vec::with_capacity(req.len());
+        let mut p = Plan { addrs: Vec::new(), lens: Vec::new(), offs: Vec::new(), rebuilt: Vec::new(), total: 0 };
         for &(m, row) in req {
             let dm = mats.get(m)?;
             if row >= dm.height {
                 return None;
             }
-            addrs.push((dm.ptr + row * dm.width * 4) as u64);
-            lens.push(dm.width as u64);
+            match dm.rebuilt {
+                Some(s) => match p.rebuilt.iter_mut().find(|e| e.0.din == s.din) {
+                    Some(e) => {
+                        e.1.push(row as u64);
+                        e.2.push(p.total);
+                    }
+                    None => p.rebuilt.push((s, vec![row as u64], vec![p.total])),
+                },
+                None => {
+                    p.addrs.push((dm.ptr + row * dm.width * 4) as u64);
+                    p.lens.push(dm.width as u64);
+                    p.offs.push(p.total);
+                }
+            }
+            p.total += dm.width;
         }
-        Some((addrs, lens))
+        Some(p)
     }) else {
         return false;
     };
-    if lens.iter().sum::<u64>() as usize != out.len() {
+    if p.total != out.len() {
         return false;
     }
     let g = SlotGuard::take();
-    let mut buf: *const u32 = std::ptr::null();
-    let rc = unsafe { p3g_gather(g.0, addrs.as_ptr(), lens.as_ptr(), addrs.len() as u64, &mut buf) };
-    if rc != 0 || buf.is_null() {
-        return false;
+    if !p.addrs.is_empty() {
+        let mut buf: *const u32 = std::ptr::null();
+        let rc = unsafe { p3g_gather(g.0, p.addrs.as_ptr(), p.lens.as_ptr(), p.addrs.len() as u64, &mut buf) };
+        if rc != 0 || buf.is_null() {
+            return false;
+        }
+        let n: u64 = p.lens.iter().sum();
+        let src = unsafe { std::slice::from_raw_parts(buf, n as usize) };
+        let mut o = 0;
+        for (&off, &len) in p.offs.iter().zip(&p.lens) {
+            let len = len as usize;
+            out[off..off + len].copy_from_slice(&src[o..o + len]);
+            o += len;
+        }
     }
-    out.copy_from_slice(unsafe { std::slice::from_raw_parts(buf, out.len()) });
+    const W: usize = BLAKE2S_TABLE_WIDTH;
+    for (s, rows, offs) in &p.rebuilt {
+        let mut tmp = vec![0u32; rows.len() * W];
+        if unsafe { p3g_b2_rows(g.0, s, rebuild_cols(), rows.as_ptr(), rows.len() as u64, tmp.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        for (i, &off) in offs.iter().enumerate() {
+            out[off..off + W].copy_from_slice(&tmp[i * W..(i + 1) * W]);
+        }
+    }
     true
 }
 
@@ -1423,6 +1684,9 @@ fn dev_download(handle: u64, mat: usize, out: &mut [u32]) -> bool {
     }
     DEV_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
     let g = SlotGuard::take();
+    if let Some(s) = mat_src(handle, mat) {
+        return unsafe { p3g_b2_download(g.0, &s, rebuild_cols(), out.as_mut_ptr()) } == 0;
+    }
     let mut buf: *const u32 = std::ptr::null();
     let rc = unsafe { p3g_download(g.0, ptr as *const u32, out.len() as u64, &mut buf) };
     if rc != 0 || buf.is_null() {
@@ -1434,10 +1698,14 @@ fn dev_download(handle: u64, mat: usize, out: &mut [u32]) -> bool {
 
 fn dev_free(handle: u64) {
     if let Some(t) = with_reg(|r| r.remove(&handle)) {
-        let bytes: usize = t.mats.iter().map(|m| m.height * m.width * 4).sum();
+        let bytes: usize = t.mats.iter().map(|m| m.bytes()).sum();
         for m in t.mats {
-            unsafe { p3g_free(0, m.ptr as *mut u32) };
+            match m.rebuilt {
+                Some(s) => unsafe { p3g_free(0, s.din as *mut u32) },
+                None => unsafe { p3g_free(0, m.ptr as *mut u32) },
+            }
         }
+        BARY_NEXT.lock().unwrap().retain(|e| e.0 != handle);
         for (p, _) in t.layers {
             unsafe { p3g_free(0, p as *mut u32) };
         }
@@ -1457,9 +1725,39 @@ fn dev_bary(req: &p3_fri::gpu_hook::BaryRequest<'_>) -> Option<Vec<u32>> {
     if w != req.width || req.rows > h {
         return None;
     }
+    let fr = frob();
+    if let Some(s) = mat_src(req.handle, req.mat) {
+        // The first h rows of the LDE are the table on the coset: rebuilt as such (no blowup), at this point and at
+        // the next row's, which the prover asks for next.
+        if req.rows as u64 != s.h || req.g != s.shift {
+            return None;
+        }
+        {
+            let mut next = BARY_NEXT.lock().unwrap();
+            if let Some(i) = next.iter().position(|e| e.0 == req.handle && e.1 == req.mat && e.2 == req.z) {
+                return Some(next.swap_remove(i).3);
+            }
+        }
+        let om = from_word(req.omega);
+        let z2: Vec<u32> = req.z.iter().map(|&x| word(from_word(x) * om)).collect();
+        let zs: Vec<u32> = req.z.iter().chain(&z2).copied().collect();
+        let mut out = vec![0u32; 2 * w * 8];
+        let g = SlotGuard::take();
+        let rc = unsafe {
+            p3g_b2_bary(
+                g.0, &s, rebuild_cols(), req.g, req.omega, zs.as_ptr(), 2, fr.as_ptr(), word(F::from_u32(3)),
+                out.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let second = out.split_off(w * 8);
+        BARY_NEXT.lock().unwrap().push((req.handle, req.mat, z2, second));
+        return Some(out);
+    }
     let g = SlotGuard::take();
     let mut out = vec![0u32; w * 8];
-    let fr = frob();
     let rc = unsafe {
         p3g_bary(
             g.0, ptr as *const u32, w as u64, req.rows as u64, req.g, req.omega, req.z.as_ptr(), fr.as_ptr(),
@@ -1473,49 +1771,92 @@ fn dev_reduce(req: &p3_fri::gpu_hook::ReduceRequest<'_>) -> Option<Vec<u32>> {
     if req.ext_degree != 8 || req.points.len() > 8 {
         return None;
     }
-    let terms = req
-        .terms
-        .iter()
-        .map(|t| {
-            let (ptr, h, w) = mat_ptr(t.handle, t.mat)?;
-            if w != t.width || h != req.height || t.width * 8 > req.alpha_pows.len() {
-                return None;
-            }
-            Some(Term {
-                m: ptr as *const u32,
-                width: w as u64,
-                point: t.point as u64,
-                coeff: t.coeff.try_into().ok()?,
-                y: t.y.try_into().ok()?,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
+    // Terms over matrices on the device go to one reduction. A rebuilt table's terms share one pass that makes
+    // sum_i alpha^i f_i(x_j) for every row j (acc, 8 words a row); acc then goes through the same reduction as a
+    // matrix of width 8 with the extension's basis for alpha's powers, which gives exactly the table's terms.
+    let mut dev_terms = Vec::new();
+    let mut rebuilt: Vec<(B2Src, Vec<Term>)> = Vec::new();
+    for t in &req.terms {
+        let (ptr, h, w) = mat_ptr(t.handle, t.mat)?;
+        if w != t.width || h != req.height || t.width * 8 > req.alpha_pows.len() {
+            return None;
+        }
+        let term = Term {
+            m: ptr as *const u32,
+            width: w as u64,
+            point: t.point as u64,
+            coeff: t.coeff.try_into().ok()?,
+            y: t.y.try_into().ok()?,
+        };
+        match mat_src(t.handle, t.mat) {
+            Some(s) => match rebuilt.iter_mut().find(|e| e.0.din == s.din) {
+                Some(e) => e.1.push(term),
+                None => rebuilt.push((s, vec![term])),
+            },
+            None => dev_terms.push(term),
+        }
+    }
     let points: Vec<u32> = req.points.iter().flatten().copied().collect();
     let g = SlotGuard::take();
-    let mut buf: *const u32 = std::ptr::null();
     let fr = frob();
-    let rc = unsafe {
-        p3g_reduce(
-            g.0, req.height as u64, req.g, req.omega, points.as_ptr(), req.points.len() as u64,
-            req.alpha_pows.as_ptr(), (req.alpha_pows.len() / 8) as u64, terms.as_ptr(), terms.len() as u64,
-            fr.as_ptr(), word(F::from_u32(3)), word(F::ONE), &mut buf,
-        )
+    let one = word(F::ONE);
+    let reduce = |terms: &[Term], alpha_pows: &[u32], out: &mut [u32]| -> bool {
+        let mut buf: *const u32 = std::ptr::null();
+        let rc = unsafe {
+            p3g_reduce(
+                g.0, req.height as u64, req.g, req.omega, points.as_ptr(), req.points.len() as u64,
+                alpha_pows.as_ptr(), (alpha_pows.len() / 8) as u64, terms.as_ptr(), terms.len() as u64, fr.as_ptr(),
+                word(F::from_u32(3)), one, &mut buf,
+            )
+        };
+        if rc != 0 || buf.is_null() {
+            return false;
+        }
+        copy_out(buf, out);
+        true
     };
-    if rc != 0 || buf.is_null() {
-        return None;
-    }
     let mut out = Vec::<u32>::with_capacity(req.height * 8);
-    // Every word is written by copy_out below.
-    unsafe { out.set_len(req.height * 8) };
-    copy_out(buf, &mut out);
+    if dev_terms.is_empty() {
+        out.resize(req.height * 8, 0);
+    } else {
+        // Every word is written by the reduction (or the vector is dropped).
+        unsafe { out.set_len(req.height * 8) };
+        if !reduce(&dev_terms, req.alpha_pows, &mut out) {
+            return None;
+        }
+    }
+    if !rebuilt.is_empty() {
+        let basis: Vec<u32> = (0..64).map(|i| if i % 9 == 0 { one } else { 0 }).collect();
+        let mut part = vec![0u32; req.height * 8];
+        for (s, terms) in &rebuilt {
+            let mut acc: *mut u32 = std::ptr::null_mut();
+            if unsafe { p3g_b2_acc(g.0, s, rebuild_cols(), req.alpha_pows.as_ptr(), &mut acc) } != 0 || acc.is_null() {
+                return None;
+            }
+            let terms: Vec<Term> =
+                terms.iter().map(|t| Term { m: acc, width: 8, point: t.point, coeff: t.coeff, y: t.y }).collect();
+            let ok = reduce(&terms, &basis, &mut part);
+            unsafe { p3g_free(g.0, acc) };
+            if !ok {
+                return None;
+            }
+            // extension values add word by word, mod p (Montgomery form keeps sums)
+            const P: u32 = 0x7f00_0001;
+            for (a, &b) in out.iter_mut().zip(&part) {
+                let x = *a + b;
+                *a = if x >= P { x - P } else { x };
+            }
+        }
+    }
     DEV_REDUCES.fetch_add(1, Ordering::Relaxed);
     Some(out)
 }
 
 fn quotient_from_device(req: &QuotientRequest<'_>, dev: &p3_batch_stark::gpu_hook::DeviceSources) -> Option<Vec<u32>> {
+    // (a rebuilt table has no pointer: its quotient goes the CPU's way for now)
     let src = |s: (u64, usize)| -> Option<(usize, usize)> {
         let (ptr, h, w) = mat_ptr(s.0, s.1)?;
-        (h >= req.rows).then_some((ptr, w))
+        (h >= req.rows && ptr != 0).then_some((ptr, w))
     };
     let (main, mw) = src(dev.main)?;
     if mw != req.main_width {
@@ -1771,12 +2112,24 @@ pub fn blake2s_table_rebuild_commit(
     let shift = word(<F as p3_field::Field>::GENERATOR);
     let g_small = word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h));
     let g_big = word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h + log_blowup));
-    let rc = unsafe {
-        p3g_b2_rebuild_leaves(
-            g.0, inputs.as_flattened().as_ptr(), inputs.len() as u64, height as u64, log_blowup as u32, shift, g_small,
-            g_big, one, mont_r2(), slice_cols,
-        )
+    let din = unsafe { p3g_upload(g.0, inputs.as_flattened().as_ptr(), (inputs.len() * 28) as u64) };
+    if din.is_null() {
+        eprintln!("pq-gpu-prover: the BLAKE2s table's inputs did not fit on the device");
+        return None;
+    }
+    let src = B2Src {
+        din,
+        n_ops: inputs.len() as u64,
+        h: height as u64,
+        added_bits: log_blowup as u32,
+        shift,
+        g_small,
+        g_big,
+        one,
+        r2: mont_r2(),
     };
+    let rc = unsafe { p3g_b2_leaves(g.0, &src, slice_cols) };
+    unsafe { p3g_free(g.0, din) };
     if rc != 0 {
         eprintln!("pq-gpu-prover: rebuilding the BLAKE2s table's leaves on the device failed");
         return None;
