@@ -2242,14 +2242,64 @@ fn quotient_groups(code: &[u32], mw: usize, s_max: usize) -> Option<(Vec<u32>, V
             _ => return None,
         }
     }
-    // Best fit, widest constraints first: each into the group it widens least, if it stays within s_max.
+    // Merging: the constraints that read three columns or more start as groups (those reading the same columns as
+    // one), and the two groups that share the most columns merge while their union fits in s_max. The others then
+    // go to a group that holds their columns, else to the one they widen least, else to a new one.
     let count = |s: &[u64]| s.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+    let union_count = |a: &[u64], b: &[u64]| a.iter().zip(b).map(|(x, y)| (x | y).count_ones() as usize).sum::<usize>();
     let sizes: Vec<usize> = accs.iter().map(|(_, s)| count(s)).collect();
-    let mut order: Vec<usize> = (0..accs.len()).collect();
-    order.sort_by_key(|&k| (std::cmp::Reverse(sizes[k]), accs[k].1.iter().position(|w| *w != 0).unwrap_or(0)));
     let mut groups: Vec<(Vec<u64>, usize, Vec<usize>)> = Vec::new();
+    {
+        let mut by_set: std::collections::HashMap<&[u64], usize> = std::collections::HashMap::new();
+        for (k, (_, set)) in accs.iter().enumerate() {
+            if sizes[k] < 3 {
+                continue;
+            }
+            match by_set.get(&set[..]) {
+                Some(&gi) => groups[gi].2.push(k),
+                None => {
+                    by_set.insert(&set[..], groups.len());
+                    groups.push((set.clone(), sizes[k], vec![k]));
+                }
+            }
+        }
+    }
+    let mut alive = vec![true; groups.len()];
+    let pair = |groups: &[(Vec<u64>, usize, Vec<usize>)], i: usize, j: usize| {
+        let n = union_count(&groups[i].0, &groups[j].0);
+        let saved = groups[i].1 + groups[j].1 - n;
+        (n <= s_max && saved > 0).then_some((saved, std::cmp::Reverse(n), std::cmp::Reverse(i), std::cmp::Reverse(j)))
+    };
+    let mut heap = std::collections::BinaryHeap::new();
+    for i in 0..groups.len() {
+        for j in i + 1..groups.len() {
+            heap.extend(pair(&groups, i, j));
+        }
+    }
+    while let Some((_, _, std::cmp::Reverse(i), std::cmp::Reverse(j))) = heap.pop() {
+        if !alive[i] || !alive[j] {
+            continue;
+        }
+        let set: Vec<u64> = groups[i].0.iter().zip(&groups[j].0).map(|(x, y)| x | y).collect();
+        let n = count(&set);
+        let mut members = std::mem::take(&mut groups[i].2);
+        members.append(&mut groups[j].2);
+        alive[i] = false;
+        alive[j] = false;
+        groups.push((set, n, members));
+        alive.push(true);
+        let new = groups.len() - 1;
+        for x in 0..new {
+            if alive[x] {
+                heap.extend(pair(&groups, x, new));
+            }
+        }
+    }
+    let mut groups: Vec<_> = groups.into_iter().zip(alive).filter(|(_, a)| *a).map(|(g, _)| g).collect();
+    let mut rest: Vec<usize> = (0..accs.len()).filter(|&k| sizes[k] < 3).collect();
+    rest.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
     let mut colless = Vec::new();
-    for &k in &order {
+    for k in rest {
         let c = &accs[k].1;
         if sizes[k] == 0 {
             colless.push(k);
@@ -2330,7 +2380,7 @@ fn quotient_groups(code: &[u32], mw: usize, s_max: usize) -> Option<(Vec<u32>, V
 
 /// The quotient of an AIR whose main trace is a rebuilt BLAKE2s table: a group of constraints at a time, each
 /// rebuilding only the columns it reads (p3g_b2_quotient). Its prep and perm are on the device, or have their first
-/// rows uploaded for the call. Groups of P3GPU_QUOTIENT_GROUP columns (default 64), narrower if the card runs out.
+/// rows uploaded for the call. Groups of P3GPU_QUOTIENT_GROUP columns (default 128), narrower if the card runs out.
 fn quotient_rebuilt(req: &QuotientRequest<'_>, s: &B2Src, prep: Option<&QSrc>, perm: Option<&QSrc>) -> Option<Vec<u32>> {
     let d = 8;
     let t0 = std::time::Instant::now();
@@ -2365,7 +2415,7 @@ fn quotient_rebuilt(req: &QuotientRequest<'_>, s: &B2Src, prep: Option<&QSrc>, p
     dump_quotient(req, s, pw, qw);
     let sel: [*const u32; 4] = req.selectors.map(|s| s.as_ptr());
     let mut out = vec![0u32; req.rows * d];
-    let mut s_max = std::env::var("P3GPU_QUOTIENT_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+    let mut s_max = std::env::var("P3GPU_QUOTIENT_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(128);
     let ok = loop {
         let Some((gcols, gcol_off, code, code_off)) = quotient_groups(req.code, req.main_width, s_max) else {
             break false;
@@ -2390,7 +2440,7 @@ fn quotient_rebuilt(req: &QuotientRequest<'_>, s: &B2Src, prep: Option<&QSrc>, p
         if s_max <= 16 {
             break false;
         }
-        s_max /= 2;
+        s_max = if s_max > 64 { s_max - 32 } else { s_max / 2 };
     };
     free(&uploaded);
     drop(g);

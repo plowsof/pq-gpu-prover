@@ -1473,8 +1473,10 @@ struct QuotientK {
     // non-zero: thread t does row bitrev(t, log_rows), so that it reads row t of each bit-reversed source (reads of
     // neighbouring threads are neighbours); the selectors are given, and out is left, in that order too
     unsigned tbr;
-    // non-zero: main is column by column in natural order, column x row r at x * wrap + r
+    // non-zero: main is column by column in natural order, a chunk of rows: column x of row r0 + j at x * mpitch + j
+    // (its rows run on past the chunk by next, wrapping round); thread t does row r0 + t
     unsigned mcol;
+    u64 r0, mpitch;
     DEV u64 src(u64 r) const { return brev ? bitrev(r, log_rows) : r; }
     DEV void operator()(u64 t) const { quotient_row<Q_BASE_REGS, Q_EXT_REGS>(*this, t); }
 };
@@ -1485,6 +1487,7 @@ template <int NB, int NE> DEV void quotient_row(const QuotientK& k, u64 t) {
     u32 e[NE][QD];
     u32 acc[QD];
     for (int j = 0; j < QD; j++) acc[j] = 0;
+    t += k.r0;  // the row's place in the selectors and the result
     u64 r = k.tbr ? bitrev(t, k.log_rows) : t;
     u64 rn = k.src((r + k.next) % k.wrap);
     u64 rc = k.src(r);
@@ -1494,7 +1497,7 @@ template <int NB, int NE> DEV void quotient_row(const QuotientK& k, u64 t) {
         u32 o = in[0], d = in[1], x = in[2], y = in[3];
         switch (o) {
         case B_MAIN:
-            b[d] = k.mcol ? k.main[(u64)x * k.wrap + (y ? (r + k.next) % k.wrap : r)] : k.main[(y ? rn : rc) * k.mw + x];
+            b[d] = k.mcol ? k.main[(u64)x * k.mpitch + (t - k.r0) + (y ? k.next : 0)] : k.main[(y ? rn : rc) * k.mw + x];
             break;
         case B_PREP: b[d] = k.prep[(y ? rn : rc) * k.pw + x]; break;
         case B_CONST: b[d] = k.bconst[x]; break;
@@ -2677,13 +2680,23 @@ static unsigned short* b2_dmap(Slot* c) {
 // Columns c0 .. c0 + cw of the table's LDE with blowup 2^added (added is 0 or s->added_bits): (h << added) rows by
 // cw, rows in bit-reversed order as p3g_lde makes them, on the device. The caller frees it. Null on failure. With
 // map set, the columns are those of map (laid out as g_cmap, on the device on a GPU) instead of the table's.
+// With in_place set the slice is made in the last block of the LDE's buffer, so that the LDE needs no second one.
 static u32* b2_slice_lde(Slot* c, const B2Src* s, unsigned added, unsigned c0, unsigned cw,
-                         const unsigned short* map = 0) {
+                         const unsigned short* map = 0, bool in_place = false) {
     const unsigned short* dmap = map ? map : b2_dmap(c);
     if (c->err) return 0;
     unsigned log_h = b2_log2(s->h);
     u64 rows = s->n_ops * B2_ROWS;
-    u32* d = (u32*)dalloc(c, s->h * cw * 4);
+    u64 big = s->h << added;
+    u32* base = 0;
+    u32* d;
+#ifdef __CUDACC__
+    if (in_place && added) {
+        base = (u32*)dalloc(c, big * cw * 4);
+        d = base ? base + (big - s->h) * cw : 0;
+    } else
+#endif
+        d = (u32*)dalloc(c, s->h * cw * 4);
     if (!d) return 0;
     if (s->h > rows) dzero(c, d + rows * cw, (s->h - rows) * cw * 4);
 #ifdef __CUDACC__
@@ -2703,16 +2716,16 @@ static u32* b2_slice_lde(Slot* c, const B2Src* s, unsigned added, unsigned c0, u
     }
 #endif
     if (c->err) {
-        dfree(c, d);
+        dfree(c, base ? base : d);
         return 0;
     }
     u32 gb = added ? s->g_big : s->g_small;
-    u32* big = lde_kernels(c, d, 0, s->h, cw, log_h, added, s->shift, s->g_small, gb, s->one);  // frees d
+    u32* out = lde_kernels(c, d, base, s->h, cw, log_h, added, s->shift, s->g_small, gb, s->one);  // frees d
     if (c->err) {
-        dfree(c, big);
+        dfree(c, out);
         return 0;
     }
-    return big;
+    return out;
 }
 
 static unsigned b2_slice_width(unsigned slice_cols) {
@@ -2964,27 +2977,29 @@ int p3g_b2_download(u32 si, const B2Src* s, unsigned slice_cols, u32* out) {
 // columns are dropped. The constants, the selectors (host) and prep and perm (device, bit-reversed LDEs as in
 // p3g_quotient_dev, or null) are shared by every group. rows extension values into out (host).
 #ifdef __CUDACC__
-__global__ void colnat_kernel(const u32* src, u32* dst, u64 rows, unsigned log, unsigned w) {
+__global__ void colnat_kernel(const u32* src, u32* dst, unsigned log, unsigned w, u64 r0, u64 n, u64 pitch) {
     __shared__ u32 tile[32][33];
-    u64 r0 = (u64)blockIdx.x * 32;
+    u64 j0 = (u64)blockIdx.x * 32, mask = (1ull << log) - 1;
     unsigned c0 = blockIdx.y * 32, tx = threadIdx.x, ty = threadIdx.y;
     for (unsigned j = ty; j < 32; j += 8)
-        if (r0 + j < rows && c0 + tx < w) tile[j][tx] = src[bitrev(r0 + j, log) * w + c0 + tx];
+        if (j0 + j < n && c0 + tx < w) tile[j][tx] = src[bitrev((r0 + j0 + j) & mask, log) * w + c0 + tx];
     __syncthreads();
     for (unsigned j = ty; j < 32; j += 8)
-        if (c0 + j < w && r0 + tx < rows) dst[(u64)(c0 + j) * rows + r0 + tx] = tile[tx][j];
+        if (c0 + j < w && j0 + tx < n) dst[(u64)(c0 + j) * pitch + j0 + tx] = tile[tx][j];
 }
 #endif
-// dst[k * rows + r] = src[bitrev(r, log) * w + k]: a bit-reversed matrix of w columns as columns in natural order.
-static void colnat(Slot* c, const u32* src, u32* dst, u64 rows, unsigned log, unsigned w) {
+// dst[k * pitch + j] = src[bitrev((r0 + j) mod 2^log, log) * w + k] for j < n: rows r0 .. r0 + n of a bit-reversed
+// matrix of 2^log rows and w columns, as columns in natural order.
+static void colnat(Slot* c, const u32* src, u32* dst, unsigned log, unsigned w, u64 r0, u64 n, u64 pitch) {
     if (c->err) return;
 #ifdef __CUDACC__
-    dim3 grid((unsigned)((rows + 31) / 32), (w + 31) / 32), block(32, 8);
-    colnat_kernel<<<grid, block, 0, c->s>>>(src, dst, rows, log, w);
+    dim3 grid((unsigned)((n + 31) / 32), (w + 31) / 32), block(32, 8);
+    colnat_kernel<<<grid, block, 0, c->s>>>(src, dst, log, w, r0, n, pitch);
     if (cudaGetLastError() != cudaSuccess) c->err = 1;
 #else
-    for (u64 r = 0; r < rows; r++)
-        for (unsigned k = 0; k < w; k++) dst[(u64)k * rows + r] = src[bitrev(r, log) * w + k];
+    u64 mask = (1ull << log) - 1;
+    for (u64 j = 0; j < n; j++)
+        for (unsigned k = 0; k < w; k++) dst[(u64)k * pitch + j] = src[bitrev((r0 + j) & mask, log) * w + k];
 #endif
 }
 
@@ -3028,6 +3043,9 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
 #endif
     double t_lde = 0, t_lay = 0;
     u64 cols = 0;
+    // rows a chunk (P3GPU_QUOTIENT_CHUNK, default 2^20); laying out is timed only under P3GPU_PROFILE
+    static const u64 chunk = getenv("P3GPU_QUOTIENT_CHUNK") ? strtoull(getenv("P3GPU_QUOTIENT_CHUNK"), 0, 10) : 1ull << 20;
+    static const bool prof_lay = getenv("P3GPU_PROFILE") != 0;
     for (u32 g = 0; g < n_groups && !c->err && hmap; g++) {
         u64 k0 = gcol_off[g], gw = gcol_off[g + 1] - k0;
         u32* m = 0;
@@ -3039,27 +3057,38 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
             h2d_direct(c, map, hmap, B2_ROWS * B2_WIDTH * sizeof(unsigned short));
 #endif
             double t1 = now_s();
-            m = b2_slice_lde(c, s, s->added_bits, 0, (unsigned)gw, map);
+            m = b2_slice_lde(c, s, s->added_bits, 0, (unsigned)gw, map, !rowmajor);
             dsync(c);
             t_lde += now_s() - t1;
             if (!m) break;
             cols += gw;
-            if (!rowmajor) {
-                t1 = now_s();
-                u32* mt = (u32*)dalloc(c, rows * gw * 4);
-                if (mt) colnat(c, m, mt, rows, log_rows, (unsigned)gw);
-                dsync(c);
-                dfree(c, m);
-                m = mt;
-                t_lay += now_s() - t1;
-                if (!m) break;
-            }
         }
         QuotientK k = {(const u32*)up[0].d + code_off[g] * 4, code_off[g + 1] - code_off[g], (const u32*)up[1].d,
                        (const u32*)up[2].d, rows, next, m, gw, prep, pw, perm, permw, rows,
                        {(const u32*)up[3].d, (const u32*)up[4].d, (const u32*)up[5].d, (const u32*)up[6].d}, w, dout,
-                       1, log_rows, rows, 1, rowmajor ? 1u : 0u, rowmajor ? 0u : 1u};
-        if (!c->err) launch_quotient(c, k, rows, code + code_off[g] * 4);
+                       1, log_rows, rows, 1, rowmajor ? 1u : 0u, rowmajor ? 0u : 1u, 0, 0};
+        if (rowmajor || !gw) {
+            if (!c->err) launch_quotient(c, k, rows, code + code_off[g] * 4);
+        } else {
+            // in chunks of rows, each laid out column by column first
+            u64 ch = rows < chunk ? rows : chunk;
+            k.mpitch = ch + next;
+            u32* mt = (u32*)dalloc(c, k.mpitch * gw * 4);
+            k.main = mt;
+            for (u64 r0 = 0; r0 < rows && !c->err && mt; r0 += ch) {
+                double t1 = now_s();
+                colnat(c, m, mt, log_rows, (unsigned)gw, r0, ch + next, k.mpitch);
+                if (prof_lay) {
+                    dsync(c);
+                    t_lay += now_s() - t1;
+                }
+                k.r0 = r0;
+                if (!c->err) launch_quotient(c, k, ch, code + code_off[g] * 4);
+            }
+            if (!mt) c->err = 1;
+            dsync(c);
+            dfree(c, mt);
+        }
         dsync(c);
         dfree(c, m);
     }
