@@ -126,6 +126,44 @@ Before the 42-transfer leaf can use this: its other big tables (2^21 x 920 main,
 permutation, 2^21 x 371 and 2^23 x 42 preprocessed) need about 39 GB extended, more than the card, so they need
 handles whose extensions stay in host memory behind the same hooks; and the quotient by groups (step 4).
 
+**Step 4, done (22 December 2026, RTX 3090 + EPYC 7443, 23 cores).** The quotient by groups, then the 42-transfer
+leaf end to end (`PQT_GPU=rebuild`). Each change was checked before the leaf ran: the full-size `rebuild_pcs` proof
+stays byte for byte the same (proof hash `e32ea9b5b23dc2d1`), the 8-transfer leaf's five quotients equal the CPU's
+(`PQT_GPU=rebuild-check`), and every leaf proof verifies. 42-transfer leaf, *measured*:
+
+| change | proved in | peak host memory |
+|---|---|---|
+| hybrid, the table extended on the card and kept in host memory | 52.4 s | 314.2 GB |
+| rebuilt, first run | 92.9 s | 318.9 GB |
+| only the matrix asked for copied back; matrices sharing a tree layer kept on the card | 51.3 s | 177.5 GB |
+| row images built on every lane of a warp | 49.5 s | |
+| quotient columns laid out contiguously; NTT tiles of 16 columns | 41.1 s | 177.3 GB |
+| column groups merged by shared columns (128 wide, extended in place, in row chunks) | 38.9 s | 177.5 GB |
+| each group's program compiled for the card (NVRTC) in place of the interpreter | 36.5 s | 177.5 GB |
+| opening and row sums from the table on the trace domain, not its extension | 29.4 s | 177.5 GB |
+| the table committed as a stand-in of zeros instead of a copy | 28.1 s | 176.0 GB |
+
+Where the 28.1 s goes (Plonky3's spans, *measured*): building the circuit's traces 1.5 s; main commit 5.1 s (table
+leaves 3.2 s); permutation traces 2.1 s on the CPU; their commit 1.6 s; quotients 8.7 s (the table's 7.9 s: 5.3 s
+rebuilding 3,116 columns in 25 groups, 2.6 s running the compiled programs); openings 5.4 s; FRI queries 3.0 s (the
+query-rows pass 2.9 s).
+
+Notes:
+- Groups: 2,747 constraints merged by shared columns into 25 groups of at most 128 columns, 3,116 columns rebuilt
+  (1.58 times the table; the first greedy grouping at 64 rebuilt 4,432).
+- Compiled programs: one CUDA kernel a group, compiled once with NVRTC (87 s on 23 threads) and kept as cubins
+  (`P3GPU_JIT_CACHE`); the quotient's result is the same as the interpreter's. `P3GPU_QUOTIENT_JIT=0` uses the
+  interpreter.
+- Opening sums: f(z) for f of degree < n is a sum over the trace domain H as well as over the coset gH, so the sums are
+  made over the table as built (no extension) and scaled by g^n (z^n - 1)/(z^n - g^n). Row sums are linear in the
+  columns: summed over H, then eight columns extended instead of 1,968. `P3GPU_B2_SUMS_ON_LDE=1` uses the extension.
+- Stand-in: the prover copied every trace before committing, the 66 GB table too (1.6 s). The table's inputs are now
+  taken from it first and zeros are committed in its place; a stand-in the card does not commit stops the proof
+  (`P3GPU_COPY_TRACES=1` copies as before).
+- Peak host memory is set by the circuit run building the table (step 5), not by the prover.
+- The extension (NTT) reaches about 35 to 40% of the card's memory bandwidth (*estimate* from bytes moved and pass
+  times); the leaves, quotient and query-rows passes all depend on it.
+
 ## What it could give (*estimate*)
 
 | | today (*measured*) | with rebuilding (*estimate*) |
@@ -133,8 +171,8 @@ handles whose extensions stay in host memory behind the same hooks; and the quot
 | commit of the big table | about 17 s | about 2 s |
 | openings | about 11 s | about 2 to 4 s (two passes) |
 | quotient | about 12.6 s | about the same, more with overlap, less with a better constraint compiler |
-| 42-transfer leaf | 51.8 s | about 20 to 30 s |
-| host memory per leaf | about 300 GiB | under 170 GiB after step 4, much less after step 5 |
+| 42-transfer leaf | 51.8 s | about 20 to 30 s (*measured* after step 4: 28.1 s) |
+| host memory per leaf | about 300 GiB | under 170 GiB after step 4 (*measured*: 176 GB), much less after step 5 |
 
 Lower host memory matters as much as time: leaves would fit far cheaper machines.
 
