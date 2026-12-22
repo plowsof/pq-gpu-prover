@@ -42,6 +42,10 @@ extern "C" {
     fn p3g_max_slots() -> u32;
     fn p3g_upload(slot: u32, host: *const u32, words: u64) -> *mut u32;
     fn p3g_free(slot: u32, dev: *mut u32);
+    fn p3g_alloc(slot: u32, words: u64) -> *mut u32;
+    fn p3g_mem_free() -> u64;
+    fn p3g_give_leaves(slot: u32, leaves: *mut u32);
+    fn p3g_absorb(slot: u32, m: *const u32, rows: u64, cw: u64, c0: u64, w: u64, st: *mut u32) -> i32;
     fn p3g_lde(
         slot: u32,
         input: *const u32, h: u64, w: u64, added_bits: u32, shift: u32, g_small: u32, g_big: u32, one: u32,
@@ -224,8 +228,17 @@ pub fn quotient_gather_seconds() -> f64 {
     p3_batch_stark::gpu_hook::gather_seconds()
 }
 
+/// Quotients whose traces take more than a third of the card's free memory stay on the CPU.
+fn limit_quotients() {
+    let free = unsafe { p3g_mem_free() };
+    if free != u64::MAX {
+        p3_batch_stark::gpu_hook::set_max_words((free / 4 / 3) as usize);
+    }
+}
+
 pub fn enable() {
     init();
+    limit_quotients();
     set_lde_hook(Some(lde_hook));
     set_tree_hook(Some(tree_hook));
     set_quotient_hook(Some(quotient_hook));
@@ -308,6 +321,12 @@ fn lde_hook(req: &LdeRequest<'_>) -> Option<Vec<u32>> {
     }
     let h = req.values.len() / req.width;
     let n = (h << req.added_bits) * req.width;
+    // A matrix whose input and LDE do not both fit on the card goes through in column slices.
+    let need = (h + (h << req.added_bits)) * req.width * 4;
+    let forced = std::env::var("P3GPU_LDE_SLICE_COLS").ok().and_then(|v| v.parse::<usize>().ok());
+    if forced.is_some() || need as u64 > unsafe { p3g_mem_free() } / 10 * 8 {
+        return lde_sliced(req, h, forced);
+    }
     let t0 = std::time::Instant::now();
     let g = SlotGuard::take();
     add(&T_WAIT, t0);
@@ -322,8 +341,8 @@ fn lde_hook(req: &LdeRequest<'_>) -> Option<Vec<u32>> {
         )
     };
     if rc != 0 || buf.is_null() || dev.is_null() {
-        FALLBACKS.fetch_add(1, Ordering::Relaxed);
-        return None;
+        drop(g);
+        return lde_sliced(req, h, None);
     }
     let mut out = Vec::<u32>::with_capacity(n);
     // Every word is written by copy_out below.
@@ -333,6 +352,157 @@ fn lde_hook(req: &LdeRequest<'_>) -> Option<Vec<u32>> {
     add(&T_LDE, t0);
     LDE_CALLS.fetch_add(1, Ordering::SeqCst);
     Some(out)
+}
+
+/// Run `f(first_row, rows)` over `rows` rows on plain threads (see copy_out: no rayon while a slot is held).
+fn par_rows(rows: usize, f: impl Fn(usize, usize) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
+    let chunk = rows.div_ceil(threads).max(1);
+    std::thread::scope(|sc| {
+        for r0 in (0..rows).step_by(chunk) {
+            let f = &f;
+            sc.spawn(move || f(r0, chunk.min(rows - r0)));
+        }
+    });
+}
+
+/// Leaf digests made with a sliced LDE (lde_sliced), on the device, for the tree that commits that LDE next: the
+/// host LDE is recognised as the LDE cache recognises its matrices.
+struct Leaves {
+    host: usize,
+    words: usize,
+    sample: [u32; 8],
+    dev: usize,
+    rows: usize,
+}
+static LEAVES: Mutex<Vec<Leaves>> = Mutex::new(Vec::new());
+static SLICED: AtomicUsize = AtomicUsize::new(0);
+static GIVEN: AtomicUsize = AtomicUsize::new(0);
+
+/// How many trees took their leaves from a sliced LDE.
+pub fn trees_with_given_leaves() -> usize {
+    GIVEN.load(Ordering::Relaxed)
+}
+
+/// How many LDEs went through the card in column slices.
+pub fn sliced_ldes() -> usize {
+    SLICED.load(Ordering::Relaxed)
+}
+
+fn leaves_take(host: &[u32], rows: usize) -> Option<*mut u32> {
+    let mut l = LEAVES.lock().unwrap();
+    let i = l.iter().position(|e| e.host == host.as_ptr() as usize && e.words == host.len() && e.rows == rows)?;
+    let e = l.remove(i);
+    if e.sample != sample(host) {
+        unsafe { p3g_free(0, e.dev as *mut u32) };
+        return None;
+    }
+    Some(e.dev as *mut u32)
+}
+
+/// The LDE of a matrix too big for the card, a column slice at a time: each slice is gathered on the host, extended
+/// on the card, absorbed into per-row BLAKE2s states there (the leaves of the tree that commits it), and copied
+/// back into place. Slices are as wide as half the free device memory allows (P3GPU_LDE_SLICE_COLS forces a
+/// width), a multiple of 16 columns so that every slice but the last is whole BLAKE2s blocks.
+fn lde_sliced(req: &LdeRequest<'_>, h: usize, forced: Option<usize>) -> Option<Vec<u32>> {
+    let w = req.width;
+    let big = h << req.added_bits;
+    let n = big * w;
+    let t0 = std::time::Instant::now();
+    let g = SlotGuard::take();
+    add(&T_WAIT, t0);
+    let t0 = std::time::Instant::now();
+    let st = unsafe { p3g_alloc(g.0, (big * TD) as u64) };
+    if st.is_null() {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let mut cw = match forced {
+        Some(c) => c.max(16) / 16 * 16,
+        None => {
+            let free = unsafe { p3g_mem_free() } as usize / 2;
+            (free / ((h + big) * 4)).max(16) / 16 * 16
+        }
+    };
+    let mut out = Vec::<u32>::with_capacity(n);
+    // Every word is written by the slices below.
+    unsafe { out.set_len(n) };
+    let mut slice_in = Vec::<u32>::with_capacity(h * cw.min(w));
+    let mut c0 = 0usize;
+    while c0 < w {
+        let c = cw.min(w - c0);
+        unsafe { slice_in.set_len(h * c) };
+        {
+            let src = req.values;
+            let dst = SendPtr(slice_in.as_mut_ptr());
+            par_rows(h, |r0, rs| {
+                for r in r0..r0 + rs {
+                    let d = unsafe { std::slice::from_raw_parts_mut(dst.get().add(r * c), c) };
+                    d.copy_from_slice(&src[r * w + c0..r * w + c0 + c]);
+                }
+            });
+        }
+        let mut buf: *const u32 = std::ptr::null();
+        let mut dev: *mut u32 = std::ptr::null_mut();
+        let rc = unsafe {
+            p3g_lde(
+                g.0, slice_in.as_ptr(), h as u64, c as u64, req.added_bits as u32, req.shift, req.g_small,
+                req.g_big, word(F::ONE), &mut buf, 1, &mut dev,
+            )
+        };
+        if rc != 0 || buf.is_null() || dev.is_null() {
+            if !dev.is_null() {
+                unsafe { p3g_free(g.0, dev) };
+            }
+            if cw > 16 {
+                cw = (cw / 2).max(16) / 16 * 16;
+                continue;
+            }
+            unsafe { p3g_free(g.0, st) };
+            FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let rc = unsafe { p3g_absorb(g.0, dev, big as u64, c as u64, c0 as u64, w as u64, st) };
+        unsafe { p3g_free(g.0, dev) };
+        if rc != 0 {
+            unsafe { p3g_free(g.0, st) };
+            FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        {
+            let src = unsafe { std::slice::from_raw_parts(buf, big * c) };
+            let dst = SendPtr(out.as_mut_ptr());
+            par_rows(big, |r0, rs| {
+                for r in r0..r0 + rs {
+                    let d = unsafe { std::slice::from_raw_parts_mut(dst.get().add(r * w + c0), c) };
+                    d.copy_from_slice(&src[r * c..r * c + c]);
+                }
+            });
+        }
+        c0 += c;
+    }
+    {
+        let mut l = LEAVES.lock().unwrap();
+        while l.len() >= 4 {
+            let old = l.remove(0);
+            unsafe { p3g_free(g.0, old.dev as *mut u32) };
+        }
+        l.push(Leaves { host: out.as_ptr() as usize, words: n, sample: sample(&out), dev: st as usize, rows: big });
+    }
+    add(&T_LDE, t0);
+    LDE_CALLS.fetch_add(1, Ordering::SeqCst);
+    SLICED.fetch_add(1, Ordering::SeqCst);
+    Some(out)
+}
+
+#[derive(Clone, Copy)]
+struct SendPtr(*mut u32);
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+impl SendPtr {
+    fn get(self) -> *mut u32 {
+        self.0
+    }
 }
 
 fn tree_hook(t: &HookTypes, layers: &[HookLayer<'_>]) -> Option<Vec<Vec<u32>>> {
@@ -398,6 +568,17 @@ fn tree_hook(t: &HookTypes, layers: &[HookLayer<'_>]) -> Option<Vec<Vec<u32>>> {
     // Every matrix as device parts, in layer order: from the cache, or uploaded as they lie.
     let mut parts = Vec::new();
     let mut to_free: Vec<*mut u32> = Vec::new();
+    // Layer 0 made of one matrix whose leaves a sliced LDE already made: those leaves, and no upload.
+    let mut given: Option<*mut u32> = None;
+    if let [Src::Raw(ps)] = srcs[0].as_slice() {
+        if let [p] = ps {
+            let width = p.row_bytes / 4;
+            if width > 0 && p.height == layers[0].computed {
+                let host = unsafe { std::slice::from_raw_parts(p.ptr.cast::<u32>(), width * p.height) };
+                given = leaves_take(host, p.height);
+            }
+        }
+    }
     let (mut first, mut count, mut computed, mut padded, mut inj) = (vec![], vec![], vec![], vec![], vec![]);
     let mut failed = false;
     let mut put = |host: &[u32], width: usize, cached: bool, parts: &mut Vec<PartRef>| {
@@ -415,11 +596,18 @@ fn tree_hook(t: &HookTypes, layers: &[HookLayer<'_>]) -> Option<Vec<Vec<u32>>> {
         }
         parts.push(PartRef { ptr: dev, width: width as u64 });
     };
-    for (l, ls) in layers.iter().zip(&srcs) {
+    for (li, (l, ls)) in layers.iter().zip(&srcs).enumerate() {
         first.push(parts.len() as u32);
         computed.push(l.computed as u64);
         padded.push(l.padded as u64);
         inj.push(l.matrices.first().map_or(0, |m| m.height as u64));
+        if li == 0 && given.is_some() {
+            if let Src::Raw(ps) = &ls[0] {
+                parts.push(PartRef { ptr: std::ptr::null(), width: (ps[0].row_bytes / 4) as u64 });
+            }
+            count.push(1);
+            continue;
+        }
         for src in ls {
             match src {
                 Src::Raw(ps) => {
@@ -450,7 +638,14 @@ fn tree_hook(t: &HookTypes, layers: &[HookLayer<'_>]) -> Option<Vec<Vec<u32>>> {
         None
     };
     if failed {
+        if let Some(d) = given {
+            unsafe { p3g_free(g.0, d) };
+        }
         return give_up(&to_free);
+    }
+    if let Some(d) = given {
+        unsafe { p3g_give_leaves(g.0, d) };
+        GIVEN.fetch_add(1, Ordering::Relaxed);
     }
 
     let total: usize = padded.iter().sum::<u64>() as usize * TD;

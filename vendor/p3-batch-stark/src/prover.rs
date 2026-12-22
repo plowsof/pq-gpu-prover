@@ -1073,6 +1073,13 @@ where
             }
             v
         };
+        let words = trace_on_quotient_domain.height()
+            * (trace_on_quotient_domain.width()
+                + preprocessed_on_quotient_domain.map_or(0, |m| m.width())
+                + opt_permutation_on_quotient_domain.map_or(0, |m| m.width()));
+        if words > crate::gpu_hook::max_words() {
+            return None;
+        }
         let t_gather = crate::gpu_hook::now();
         let main = gather(trace_on_quotient_domain);
         let prep = preprocessed_on_quotient_domain.map(gather).unwrap_or_default();

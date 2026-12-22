@@ -91,6 +91,18 @@ pub(crate) fn commit_quotient_evals() -> bool {
     QUOTIENT_EVALS.load(Ordering::SeqCst)
 }
 
+static MAX_WORDS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// The most words of traces (main, preprocessed and permutation, on the quotient domain) the hook takes: bigger
+/// quotients stay on the CPU without first being copied out for the hook.
+pub fn set_max_words(words: usize) {
+    MAX_WORDS.store(words, Ordering::SeqCst);
+}
+
+pub(crate) fn max_words() -> usize {
+    MAX_WORDS.load(Ordering::SeqCst)
+}
+
 /// Returns the quotient, `rows` extension values of D words, or None to leave it to the CPU.
 pub type QuotientHook = fn(&QuotientRequest<'_>) -> Option<Vec<u32>>;
 

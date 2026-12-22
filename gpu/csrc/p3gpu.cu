@@ -488,6 +488,84 @@ __global__ void leaf_staged_kernel(const u32* m, u64 width, u64 rows, u32* out) 
 }
 #endif
 
+// Leaves of a matrix too big for the device, made a column slice at a time: columns c0 .. c0 + cw of every row
+// (the slice, row-major, cw words a row) absorbed into that row's BLAKE2s state (8 words), as hash_row would over
+// rows W words wide. The state starts at c0 = 0; the last block gets the final flag when c0 + cw = W. Every slice
+// but the last must be a whole number of blocks (cw a multiple of 16).
+DEV void absorb_row(const u32* row, u64 cw, u64 c0, u64 W, u32* st) {
+    u32 h[8], blk[16];
+    if (c0 == 0) {
+        b2_init(h);
+    } else {
+        for (int j = 0; j < 8; j++) h[j] = st[j];
+    }
+    for (u64 b = 0; b < cw; b += 16) {
+        u64 n = cw - b < 16 ? cw - b : 16;
+        for (int k = 0; k < 16; k++) blk[k] = (u64)k < n ? row[b + k] : 0;
+        u64 t = c0 + b + n;
+        b2_compress(h, blk, t * 4, t == W);
+    }
+    if (W == 0) {
+        for (int k = 0; k < 16; k++) blk[k] = 0;
+        b2_compress(h, blk, 0, true);
+    }
+    for (int j = 0; j < 8; j++) st[j] = h[j];
+}
+struct AbsorbK {
+    const u32* m;
+    u64 cw, c0, W;
+    u32* st;
+    DEV void operator()(u64 r) const { absorb_row(m + r * cw, cw, c0, W, st + r * 8); }
+};
+#ifdef __CUDACC__
+// AbsorbK with the rows staged through shared memory as leaf_staged_kernel does (cw a multiple of 4, 16-byte
+// aligned rows).
+__global__ void absorb_staged_kernel(const u32* m, u64 cw, u64 rows, u64 c0, u64 W, u32* st) {
+    __shared__ u32 tile[LEAF_ROWS][LEAF_CHUNK + 1];
+    u64 r0 = (u64)blockIdx.x * LEAF_ROWS;
+    u64 r = r0 + threadIdx.x;
+    u32 h[8], blk[16];
+    if (r < rows) {
+        if (c0 == 0) {
+            b2_init(h);
+        } else {
+            for (int j = 0; j < 8; j++) h[j] = st[r * 8 + j];
+        }
+    }
+    const u32 per_row = LEAF_CHUNK / 4;
+    for (u64 off = 0; off < cw; off += LEAF_CHUNK) {
+        u64 n_here = cw - off < LEAF_CHUNK ? cw - off : LEAF_CHUNK;
+        u32 pieces = (u32)(n_here / 4);
+        __syncthreads();
+        for (u32 e = threadIdx.x; e < LEAF_ROWS * per_row; e += LEAF_ROWS) {
+            u32 lr = e / per_row, pc = e % per_row;
+            if (pc < pieces && r0 + lr < rows) {
+                uint4 q = *(const uint4*)(m + (r0 + lr) * cw + off + 4 * pc);
+                u32* t = &tile[lr][4 * pc];
+                t[0] = q.x; t[1] = q.y; t[2] = q.z; t[3] = q.w;
+            }
+        }
+        __syncthreads();
+        if (r < rows) {
+            for (u64 b = 0; b < n_here; b += 16) {
+                u64 n = n_here - b < 16 ? n_here - b : 16;
+#pragma unroll
+                for (int k = 0; k < 16; k++) blk[k] = (u64)k < n ? tile[threadIdx.x][b + k] : 0;
+                u64 t = c0 + off + b + n;
+                b2_compress(h, blk, t * 4, t == W);
+            }
+        }
+    }
+    if (r < rows) {
+        if (W == 0) {
+            for (int k = 0; k < 16; k++) blk[k] = 0;
+            b2_compress(h, blk, 0, true);
+        }
+        for (int j = 0; j < 8; j++) st[r * 8 + j] = h[j];
+    }
+}
+#endif
+
 struct LeafK {
     const PartRef* parts;
     u32 n_parts;
@@ -557,6 +635,52 @@ u32* p3g_upload(u32 si, const u32* host, u64 words) {
     return d;
 }
 void p3g_free(u32 si, u32* d) { dfree(slot(si), d); }
+
+// Device memory, uninitialised; null on failure.
+u32* p3g_alloc(u32 si, u64 words) {
+    Slot* c = slot(si);
+    c->err = 0;
+    u32* d = (u32*)dalloc(c, (words ? words : 1) * 4);
+    if (c->err && d) {
+        dfree(c, d);
+        return 0;
+    }
+    return d;
+}
+
+// Free device memory in bytes (the CPU build: as much as the machine has, here taken as unlimited).
+u64 p3g_mem_free(void) {
+#ifdef __CUDACC__
+    size_t f = 0, t = 0;
+    if (cudaMemGetInfo(&f, &t) != cudaSuccess) { cudaGetLastError(); return 0; }
+    return f;
+#else
+    return ~0ull;
+#endif
+}
+
+// The next p3g_tree in this slot takes `leaves` (device, its layer 0's digests) as that layer and frees it.
+void p3g_give_leaves(u32 si, u32* leaves) { slot(si)->leaves = leaves; }
+
+// Absorb columns c0 .. c0 + cw (the device slice m, rows by cw) into the per-row BLAKE2s states st (device,
+// rows by 8 words) of rows W words wide: see absorb_row. Non-zero on failure.
+int p3g_absorb(u32 si, const u32* m, u64 rows, u64 cw, u64 c0, u64 W, u32* st) {
+    Slot* c = slot(si);
+    c->err = 0;
+#ifdef __CUDACC__
+    if (cw % 4 == 0 && ((uintptr_t)m & 15) == 0) {
+        absorb_staged_kernel<<<(unsigned)((rows + LEAF_ROWS - 1) / LEAF_ROWS), LEAF_ROWS, 0, c->s>>>(m, cw, rows, c0,
+                                                                                                    W, st);
+        if (cudaGetLastError() != cudaSuccess) c->err = 1;
+    } else
+#endif
+    {
+        AbsorbK k = {m, cw, c0, W, st};
+        launch(c, k, rows);
+    }
+    dsync(c);
+    return c->err;
+}
 
 // The last stages of a DIF NTT (half-sizes 2^(k-1) .. 1) touch only blocks of 2^k consecutive rows, so one
 // launch does them all, a tile of 2^k rows by TILE_COLS columns at a time (in shared memory on a GPU).
@@ -1041,7 +1165,7 @@ int p3g_tree(u32 si, const PartRef* parts, const u32* first, const u32* count, c
     h2d(c, dparts, parts, n_parts * sizeof(PartRef));
 
     u32** layers = (u32**)calloc(n_layers, sizeof(u32*));
-    u32* given = c->leaves;  // layer 0 already made (p3g_blake2s_lde)
+    u32* given = c->leaves;  // layer 0 already made (p3g_blake2s_lde, p3g_give_leaves)
     c->leaves = 0;
     for (u32 l = 0; l < n_layers && !c->err; l++) {
         if (l == 0 && given) {
