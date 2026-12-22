@@ -2513,6 +2513,7 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
     return 1;  // the CPU build uses p3g_blake2s_table and p3g_lde
 #endif
 }
+}
 
 // ---- the BLAKE2s table rebuilt from its inputs, a column slice at a time (docs/rebuild-on-card.md) ----
 //
