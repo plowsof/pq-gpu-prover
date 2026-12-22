@@ -12,14 +12,14 @@ rsync -rlt --delete --exclude target --exclude .git -e "ssh ${ssh_opts[*]}" ./ "
 out=$(ssh "${ssh_opts[@]}" "$host" "cd /root/pq-gpu-prover && . /root/.cargo/env && export PATH=/usr/local/cuda/bin:\$PATH CUDA_ARCH=89 RAYON_NUM_THREADS=\${PQGPU_THREADS:-\$(nproc)} \
   && cargo build -q --release --features cuda --example throughput 2>&1 | grep -E '^error' -A5 | head -20; \
   ./target/release/examples/throughput $rows $width $blowup 3 2>&1; \
-  echo \"gpu: \$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)\"; echo \"cpu: \$(lscpu | sed -n 's/^Model name: *//p' | head -1)\"")
+  echo \"gpu model: \$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)\"; echo \"cpu model: \$(lscpu | sed -n 's/^Model name: *//p' | head -1)\"")
 cpu=$(sed -n 's/^cpu: best .*, \([0-9.]*\) billion.*/\1/p' <<<"$out")
 gpu=$(sed -n 's/^pq-gpu-prover resident: best .*, \([0-9.]*\) billion.*/\1/p' <<<"$out")
 gpu_copy=$(sed -n 's/^pq-gpu-prover: best .*, \([0-9.]*\) billion.*/\1/p' <<<"$out")
 eq=$(grep -q '^roots equal' <<<"$out" && echo yes || echo no)
 commit=$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- gpu vendor blake2s-hash || echo +dirty)
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$commit" "$what" "$kept" \
-  "$(sed -n 's/^gpu: //p' <<<"$out")" "$(sed -n 's/^cpu: //p' <<<"$out")" "$rows" "$width" "$((1 << blowup))" \
+  "$(sed -n 's/^gpu model: //p' <<<"$out")" "$(sed -n 's/^cpu model: //p' <<<"$out")" "$rows" "$width" "$((1 << blowup))" \
   "${cpu:-}" "${gpu:-}" "$eq" "copied-back path ${gpu_copy:-?}" >>bench/throughput.tsv
 if [ -z "$gpu" ]; then echo "$out" | tail -20; else grep "per run" <<<"$out" || true; fi
 echo "$what: GPU kept on card ${gpu:-failed}, copied back ${gpu_copy:-?}, CPU ${cpu:-?} billion cells/s, roots equal: $eq"
