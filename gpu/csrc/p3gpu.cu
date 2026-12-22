@@ -1261,13 +1261,14 @@ struct QuotientK {
     u32* out;
     unsigned brev;  // non-zero: sources are bit-reversed LDEs, row r at row bitrev(r, log_rows)
     unsigned log_rows;
+    u64 wrap;  // rows held in main and prep: the next row of row r is row (r + next) % wrap
     DEV u64 src(u64 r) const { return brev ? bitrev(r, log_rows) : r; }
     DEV void operator()(u64 r) const {
         u32 b[Q_BASE_REGS];
         u32 e[Q_EXT_REGS][QD];
         u32 acc[QD];
         for (int k = 0; k < QD; k++) acc[k] = 0;
-        u64 rn = src((r + next) % rows);
+        u64 rn = src((r + next) % wrap);
         u64 rc = src(r);
         for (u64 i = 0; i < n_ins; i++) {
             const u32* in = code + 4 * i;
@@ -1324,16 +1325,19 @@ u32 p3g_quotient_limits(u32* base_regs, u32* ext_regs) {
 }
 
 // The quotient of one AIR on the quotient domain: rows extension values of QD words into out (host memory).
-// sel[0..4]: is_first_row, is_last_row, is_transition, inv_vanishing, rows values each.
+// sel[0..4]: is_first_row, is_last_row, is_transition, inv_vanishing, rows values each. main and prep hold
+// data_rows rows (0: rows), and the next row of row r is row (r + next) % data_rows: a piece of the quotient
+// domain is given with the next rows of its last rows after it.
 int p3g_quotient(u32 si, const u32* code, u64 n_ins, const u32* bconst, u64 n_bconst, const u32* econst,
-                 u64 n_econst, u64 rows, u64 next, const u32* main, u64 mw, const u32* prep, u64 pw,
+                 u64 n_econst, u64 rows, u64 next, u64 data_rows, const u32* main, u64 mw, const u32* prep, u64 pw,
                  const u32* perm, u64 permw, u64 permh, const u32* const* sel, u32 w, u32* out) {
     Slot* c = slot(si);
     c->err = 0;
     double t0 = now_s();
+    if (!data_rows) data_rows = rows;
     struct Up { const void* h; u64 bytes; void* d; } up[9] = {
-        {code, n_ins * 16}, {bconst, n_bconst * 4}, {econst, n_econst * QD * 4}, {main, rows * mw * 4},
-        {prep, pw ? rows * pw * 4 : 0}, {perm, permh * permw * 4},
+        {code, n_ins * 16}, {bconst, n_bconst * 4}, {econst, n_econst * QD * 4}, {main, data_rows * mw * 4},
+        {prep, pw ? data_rows * pw * 4 : 0}, {perm, permh * permw * 4},
         {sel[0], rows * 4}, {sel[1], rows * 4}, {sel[2], rows * 4},
     };
     for (int i = 0; i < 9; i++) {
@@ -1348,7 +1352,7 @@ int p3g_quotient(u32 si, const u32* code, u64 n_ins, const u32* bconst, u64 n_bc
     c->t[6] += t1 - t0;
     QuotientK k = {(const u32*)up[0].d, n_ins, (const u32*)up[1].d, (const u32*)up[2].d, rows, next,
                    (const u32*)up[3].d, mw, (const u32*)up[4].d, pw, (const u32*)up[5].d, permw, permh,
-                   {(const u32*)up[6].d, (const u32*)up[7].d, (const u32*)up[8].d, dinv}, w, dout, 0, 0};
+                   {(const u32*)up[6].d, (const u32*)up[7].d, (const u32*)up[8].d, dinv}, w, dout, 0, 0, data_rows};
     if (!c->err) launch(c, k, rows);
     dsync(c);
     double t2 = now_s();
@@ -1386,7 +1390,7 @@ int p3g_quotient_dev(u32 si, const u32* code, u64 n_ins, const u32* bconst, u64 
     QuotientK k = {(const u32*)up[0].d, n_ins, (const u32*)up[1].d, (const u32*)up[2].d, rows, next,
                    main, mw, prep, pw, perm, permw, rows,
                    {(const u32*)up[3].d, (const u32*)up[4].d, (const u32*)up[5].d, (const u32*)up[6].d}, w, dout,
-                   1, log_rows};
+                   1, log_rows, rows};
     if (!c->err) launch(c, k, rows);
     dsync(c);
     double t2 = now_s();

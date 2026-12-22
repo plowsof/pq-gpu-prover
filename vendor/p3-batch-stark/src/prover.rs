@@ -941,6 +941,7 @@ where
         ext_consts: &ext_consts,
         rows: quotient_size,
         next_step: 1 << qdb,
+        data_rows: 0,
         main: &[],
         main_width: layout.main_width,
         prep: &[],
@@ -1063,60 +1064,80 @@ where
             permutation_challenges,
             permutation_vals,
         )?;
-        let gather = |m: &Mat| -> Vec<Val<SC>> {
+        // rows r0 .. r0 + n of a matrix, wrapping around its height
+        let gather = |m: &Mat, r0: usize, n: usize| -> Vec<Val<SC>> {
             let (h, w) = (m.height(), m.width());
-            let mut v = Val::<SC>::zero_vec(h * w);
+            let mut v = Val::<SC>::zero_vec(n * w);
             if w > 0 {
-                v.par_chunks_mut(w).enumerate().for_each(|(i, row)| {
-                    row.copy_from_slice(&m.row_slice(i).unwrap());
+                v.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
+                    row.copy_from_slice(&m.row_slice((r0 + j) % h).unwrap());
                 });
             }
             v
         };
-        let words = trace_on_quotient_domain.height()
-            * (trace_on_quotient_domain.width()
-                + preprocessed_on_quotient_domain.map_or(0, |m| m.width())
-                + opt_permutation_on_quotient_domain.map_or(0, |m| m.width()));
-        if words > crate::gpu_hook::max_words() {
+        let perm_w = opt_permutation_on_quotient_domain.map_or(0, |m| m.width());
+        let width = trace_on_quotient_domain.width() + preprocessed_on_quotient_domain.map_or(0, |m| m.width()) + perm_w;
+        // Traces bigger than the hook takes go in pieces of rows, each with the next rows of its last rows after
+        // it: the constraints read only a row and its next row.
+        let max = crate::gpu_hook::max_words();
+        let mut chunk = quotient_size;
+        while chunk > 1 && (chunk + if chunk < quotient_size { next_step } else { 0 }) * width.max(1) > max {
+            chunk /= 2;
+        }
+        if chunk < quotient_size
+            && (chunk < 1024 || (perm_w > 0 && opt_permutation_on_quotient_domain.map(|m| m.height()) != Some(quotient_size)))
+        {
             return None;
         }
-        let t_gather = crate::gpu_hook::now();
-        let main = gather(trace_on_quotient_domain);
-        let prep = preprocessed_on_quotient_domain.map(gather).unwrap_or_default();
-        let perm = opt_permutation_on_quotient_domain.map(gather).unwrap_or_default();
-        crate::gpu_hook::add_gather(t_gather);
         let w = |v: &[Val<SC>]| crate::gpu_hook::words(v).map(|x| x.to_vec());
         let ext_consts = crate::gpu_hook::ext_words::<Val<SC>, SC::Challenge>(&prog.ext_consts);
         let base_consts = w(&prog.base_consts)?;
-        let req = crate::gpu_hook::QuotientRequest {
-            field: core::any::type_name::<Val<SC>>(),
-            challenge: core::any::type_name::<SC::Challenge>(),
-            ext_degree,
-            code: &prog.code,
-            base_regs: prog.base_regs,
-            ext_regs: prog.ext_regs,
-            base_consts: &base_consts,
-            ext_consts: &ext_consts,
-            rows: quotient_size,
-            next_step,
-            main: crate::gpu_hook::words(&main)?,
-            main_width,
-            prep: crate::gpu_hook::words(&prep)?,
-            prep_width: preprocessed_on_quotient_domain.map_or(0, |p| p.width()),
-            perm: crate::gpu_hook::words(&perm)?,
-            perm_width,
-            perm_height,
-            selectors: [
-                crate::gpu_hook::words(&sels.is_first_row)?,
-                crate::gpu_hook::words(&sels.is_last_row)?,
-                crate::gpu_hook::words(&sels.is_transition)?,
-                crate::gpu_hook::words(&sels.inv_vanishing)?,
-            ],
-            device: None,
-        };
-        let out = h(&req)?;
-        if out.len() != quotient_size * ext_degree {
-            return None;
+        let sel_words = [
+            crate::gpu_hook::words(&sels.is_first_row)?,
+            crate::gpu_hook::words(&sels.is_last_row)?,
+            crate::gpu_hook::words(&sels.is_transition)?,
+            crate::gpu_hook::words(&sels.inv_vanishing)?,
+        ];
+        let mut out: Vec<u32> = Vec::with_capacity(quotient_size * ext_degree);
+        for r0 in (0..quotient_size).step_by(chunk) {
+            let whole = chunk == quotient_size;
+            let n = if whole { quotient_size } else { chunk + next_step };
+            let t_gather = crate::gpu_hook::now();
+            let main = gather(trace_on_quotient_domain, r0, n);
+            let prep = preprocessed_on_quotient_domain.map(|m| gather(m, r0, n)).unwrap_or_default();
+            let perm = match opt_permutation_on_quotient_domain {
+                Some(m) if !whole => gather(m, r0, n),
+                Some(m) => gather(m, 0, m.height()),
+                None => Vec::new(),
+            };
+            crate::gpu_hook::add_gather(t_gather);
+            let req = crate::gpu_hook::QuotientRequest {
+                field: core::any::type_name::<Val<SC>>(),
+                challenge: core::any::type_name::<SC::Challenge>(),
+                ext_degree,
+                code: &prog.code,
+                base_regs: prog.base_regs,
+                ext_regs: prog.ext_regs,
+                base_consts: &base_consts,
+                ext_consts: &ext_consts,
+                rows: chunk,
+                next_step,
+                data_rows: if whole { 0 } else { n },
+                main: crate::gpu_hook::words(&main)?,
+                main_width,
+                prep: crate::gpu_hook::words(&prep)?,
+                prep_width: preprocessed_on_quotient_domain.map_or(0, |p| p.width()),
+                perm: crate::gpu_hook::words(&perm)?,
+                perm_width,
+                perm_height: if whole { perm_height } else { n },
+                selectors: sel_words.map(|s| &s[r0..r0 + chunk]),
+                device: None,
+            };
+            let part = h(&req)?;
+            if part.len() != chunk * ext_degree {
+                return None;
+            }
+            out.extend_from_slice(&part);
         }
         let from_word = |x: u32| -> Val<SC> {
             // words() above succeeded, so Val is one u32.

@@ -55,7 +55,11 @@ pub struct QuotientRequest<'a> {
     /// points of the quotient domain; the next row of row i is row (i + next_step) % rows
     pub rows: usize,
     pub next_step: usize,
-    /// row-major, `rows` rows
+    /// rows held in `main` and `prep` (and in `perm` when it is chunked with them); 0 means `rows`. With more, the
+    /// request is a piece of the quotient domain followed by the next rows of its last rows, and the next row of
+    /// row i is row i + next_step.
+    pub data_rows: usize,
+    /// row-major, `rows` rows (`data_rows` when set)
     pub main: &'a [u32],
     pub main_width: usize,
     pub prep: &'a [u32],

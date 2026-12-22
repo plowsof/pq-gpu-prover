@@ -54,8 +54,8 @@ extern "C" {
     fn p3g_quotient_limits(base_regs: *mut u32, ext_regs: *mut u32) -> u32;
     fn p3g_quotient(
         slot: u32, code: *const u32, n_ins: u64, bconst: *const u32, n_bconst: u64, econst: *const u32,
-        n_econst: u64, rows: u64, next: u64, main: *const u32, mw: u64, prep: *const u32, pw: u64,
-        perm: *const u32, permw: u64, permh: u64, sel: *const *const u32, w: u32, out: *mut u32,
+        n_econst: u64, rows: u64, next: u64, data_rows: u64, main: *const u32, mw: u64, prep: *const u32,
+        pw: u64, perm: *const u32, permw: u64, permh: u64, sel: *const *const u32, w: u32, out: *mut u32,
     ) -> i32;
     fn p3g_tree(
         slot: u32,
@@ -246,8 +246,13 @@ pub fn quotient_gather_seconds() -> f64 {
     p3_batch_stark::gpu_hook::gather_seconds()
 }
 
-/// Quotients whose traces take more than a third of the card's free memory stay on the CPU.
+/// Quotients whose traces take more than a third of the card's free memory go through it in pieces of rows
+/// (P3GPU_QUOTIENT_MAX_WORDS sets the limit in words).
 fn limit_quotients() {
+    if let Some(v) = std::env::var("P3GPU_QUOTIENT_MAX_WORDS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        p3_batch_stark::gpu_hook::set_max_words(v);
+        return;
+    }
     let free = unsafe { p3g_mem_free() };
     if free != u64::MAX {
         p3_batch_stark::gpu_hook::set_max_words((free / 4 / 3) as usize);
@@ -817,7 +822,8 @@ fn quotient_hook(req: &QuotientRequest<'_>) -> Option<Vec<u32>> {
         p3g_quotient(
             g.0, req.code.as_ptr(), (req.code.len() / 4) as u64, req.base_consts.as_ptr(),
             req.base_consts.len() as u64, req.ext_consts.as_ptr(), (req.ext_consts.len() / d) as u64,
-            req.rows as u64, req.next_step as u64, req.main.as_ptr(), req.main_width as u64, req.prep.as_ptr(),
+            req.rows as u64, req.next_step as u64, req.data_rows as u64, req.main.as_ptr(), req.main_width as u64,
+            req.prep.as_ptr(),
             req.prep_width as u64, req.perm.as_ptr(), req.perm_width as u64, req.perm_height.max(1) as u64,
             sel.as_ptr(), word(F::from_u32(3)), out.as_mut_ptr(),
         )
