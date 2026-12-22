@@ -935,7 +935,9 @@ static const u32* powers(Slot* c, u64 n, u32 base, u32 one) {
 // s = m_top / 2^(k-1). Those stages join only rows that differ in bits log s .. log m_top, so each group of 2^k
 // rows (at stride s) is done on its own, NTT_TILE columns at a time. Each NTT then reads and writes its data
 // ceil(log n / NTT_LOG) times instead of once per three stages.
+#ifndef NTT_LOG
 #define NTT_LOG 10
+#endif
 #ifndef NTT_TILE
 #define NTT_TILE 8
 #endif
