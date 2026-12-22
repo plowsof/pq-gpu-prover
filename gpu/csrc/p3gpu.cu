@@ -741,6 +741,7 @@ u32* p3g_alloc(u32 si, u64 words) {
     Slot* c = slot(si);
     c->err = 0;
     u32* d = (u32*)dalloc(c, (words ? words : 1) * 4);
+    dsync(c);  // usable on any slot's stream from here
     if (c->err && d) {
         dfree(c, d);
         return 0;

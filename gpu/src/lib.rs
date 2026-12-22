@@ -153,8 +153,9 @@ pub fn cache_hits() -> usize {
 struct Slots {
     free: Mutex<Vec<u32>>,
     ready: Condvar,
+    total: AtomicUsize,
 }
-static SLOTS: Slots = Slots { free: Mutex::new(Vec::new()), ready: Condvar::new() };
+static SLOTS: Slots = Slots { free: Mutex::new(Vec::new()), ready: Condvar::new(), total: AtomicUsize::new(0) };
 
 struct SlotGuard(u32);
 
@@ -164,6 +165,21 @@ impl SlotGuard {
         loop {
             if let Some(i) = f.pop() {
                 return SlotGuard(i);
+            }
+            f = SLOTS.ready.wait(f).unwrap();
+        }
+    }
+}
+
+impl SlotGuard {
+    /// Two slots at once (one when there is only one), taken together so that two callers never hold one each and
+    /// wait for the other's.
+    fn take_two() -> Vec<Self> {
+        let want = SLOTS.total.load(Ordering::Relaxed).clamp(1, 2);
+        let mut f = SLOTS.free.lock().unwrap();
+        loop {
+            if f.len() >= want {
+                return (0..want).map(|_| SlotGuard(f.pop().unwrap())).collect();
             }
             f = SLOTS.ready.wait(f).unwrap();
         }
@@ -218,6 +234,7 @@ fn init() {
         let n = std::env::var("P3GPU_SLOTS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4);
         let n = n.clamp(1, unsafe { p3g_max_slots() });
         *SLOTS.free.lock().unwrap() = (0..n).rev().collect();
+        SLOTS.total.store(n as usize, Ordering::Relaxed);
     });
 }
 
@@ -405,18 +422,20 @@ fn leaves_take(host: &[u32], rows: usize) -> Option<*mut u32> {
 /// The LDE of a matrix too big for the card, a column slice at a time: each slice is gathered from the host matrix,
 /// extended on the card, absorbed into per-row BLAKE2s states there (the leaves of the tree that commits it), and
 /// written back into its columns; the copies both ways go through stage buffers, host threads gathering or
-/// scattering one while the other crosses PCIe. Slices are as wide as a third of the free device memory allows
-/// (P3GPU_LDE_SLICE_COLS forces a width), a multiple of 16 columns so that every slice but the last is whole
-/// BLAKE2s blocks.
+/// scattering one while the other crosses PCIe. Two slots take alternate slices, so one slice's output comes back
+/// while the next one's input goes in; the slices are absorbed in column order. Slices are as wide as a quarter of
+/// the free device memory allows (P3GPU_LDE_SLICE_COLS forces a width), a multiple of 16 columns so that every
+/// slice but the last is whole BLAKE2s blocks.
 fn lde_sliced(req: &LdeRequest<'_>, h: usize, forced: Option<usize>) -> Option<Vec<u32>> {
     let w = req.width;
     let big = h << req.added_bits;
     let n = big * w;
     let t0 = std::time::Instant::now();
-    let g = SlotGuard::take();
+    let gs = SlotGuard::take_two();
     add(&T_WAIT, t0);
     let t0 = std::time::Instant::now();
-    let st = unsafe { p3g_alloc(g.0, (big * TD) as u64) };
+    let slots: Vec<u32> = gs.iter().map(|g| g.0).collect();
+    let st = unsafe { p3g_alloc(slots[0], (big * TD) as u64) };
     if st.is_null() {
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -428,54 +447,36 @@ fn lde_sliced(req: &LdeRequest<'_>, h: usize, forced: Option<usize>) -> Option<V
     let mut cw = match forced {
         Some(c) => c.max(16) / 16 * 16,
         None => {
-            let free = unsafe { p3g_mem_free() } as usize / 3;
+            let free = unsafe { p3g_mem_free() } as usize / 4;
             (free / ((h + big) * 4)).max(16) / 16 * 16
         }
     };
-    let mut c0 = 0usize;
-    while c0 < w {
-        let c = cw.min(w - c0);
-        let mut dev: *mut u32 = std::ptr::null_mut();
-        let rc = unsafe {
-            p3g_lde_cols(
-                g.0, req.values.as_ptr(), h as u64, w as u64, c0 as u64, c as u64, req.added_bits as u32, req.shift,
-                req.g_small, req.g_big, word(F::ONE), out.as_mut_ptr(), w as u64, 1, &mut dev,
-            )
-        };
-        let rc = if rc == 0 && !dev.is_null() {
-            let rc = unsafe { p3g_absorb(g.0, dev, big as u64, c as u64, c0 as u64, w as u64, st) };
-            unsafe { p3g_free(g.0, dev) };
-            rc
-        } else {
-            1
-        };
-        if rc != 0 {
-            if cw > 16 {
-                // narrower slices from the start: the states restart at column 0
-                cw = (cw / 2).max(16) / 16 * 16;
-                c0 = 0;
-                continue;
+    loop {
+        match slices(req, h, cw, &slots, st, &mut out) {
+            Ok(()) => break,
+            Err(()) if cw > 16 => cw = (cw / 2).max(16) / 16 * 16,
+            Err(()) => {
+                unsafe { p3g_free(slots[0], st) };
+                FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                return None;
             }
-            unsafe { p3g_free(g.0, st) };
-            FALLBACKS.fetch_add(1, Ordering::Relaxed);
-            return None;
         }
-        c0 += c;
     }
     {
         let mut l = LEAVES.lock().unwrap();
         while l.len() >= 4 {
             let old = l.remove(0);
-            unsafe { p3g_free(g.0, old.dev as *mut u32) };
+            unsafe { p3g_free(slots[0], old.dev as *mut u32) };
         }
         l.push(Leaves { host: out.as_ptr() as usize, words: n, sample: sample(&out), dev: st as usize, rows: big });
     }
-    drop(g);
+    drop(gs);
     if std::env::var_os("P3GPU_STATS").is_some() {
         eprintln!(
-            "sliced LDE 2^{} x {w} -> 2^{} rows, slices of {cw}: {:.2} s",
+            "sliced LDE 2^{} x {w} -> 2^{} rows, slices of {cw} on {} slots: {:.2} s",
             h.trailing_zeros(),
             big.trailing_zeros(),
+            slots.len(),
             t0.elapsed().as_secs_f64()
         );
     }
@@ -483,6 +484,55 @@ fn lde_sliced(req: &LdeRequest<'_>, h: usize, forced: Option<usize>) -> Option<V
     LDE_CALLS.fetch_add(1, Ordering::SeqCst);
     SLICED.fetch_add(1, Ordering::SeqCst);
     Some(out)
+}
+
+/// One pass of lde_sliced at slice width cw, a thread for each slot. Err: the card failed (out of memory, say).
+fn slices(req: &LdeRequest<'_>, h: usize, cw: usize, slots: &[u32], st: *mut u32, out: &mut [u32]) -> Result<(), ()> {
+    let w = req.width;
+    let big = h << req.added_bits;
+    let ranges: Vec<(usize, usize)> = (0..w).step_by(cw).map(|c0| (c0, cw.min(w - c0))).collect();
+    let next = AtomicUsize::new(0);
+    // the slice whose turn it is to be absorbed; usize::MAX after a failure
+    let turn = (Mutex::new(0usize), Condvar::new());
+    let (st, dst) = (st as usize, out.as_mut_ptr() as usize);
+    std::thread::scope(|sc| {
+        for &slot in slots {
+            let (ranges, next, turn) = (&ranges, &next, &turn);
+            sc.spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= ranges.len() {
+                    return;
+                }
+                let (c0, c) = ranges[i];
+                let mut dev: *mut u32 = std::ptr::null_mut();
+                let rc = unsafe {
+                    p3g_lde_cols(
+                        slot, req.values.as_ptr(), h as u64, w as u64, c0 as u64, c as u64, req.added_bits as u32,
+                        req.shift, req.g_small, req.g_big, word(F::ONE), dst as *mut u32, w as u64, 1, &mut dev,
+                    )
+                };
+                let mut t = turn.0.lock().unwrap();
+                while *t != i && *t != usize::MAX {
+                    t = turn.1.wait(t).unwrap();
+                }
+                let ok = rc == 0
+                    && !dev.is_null()
+                    && *t == i
+                    && unsafe { p3g_absorb(slot, dev, big as u64, c as u64, c0 as u64, w as u64, st as *mut u32) } == 0;
+                *t = if ok { i + 1 } else { usize::MAX };
+                drop(t);
+                turn.1.notify_all();
+                if !dev.is_null() {
+                    unsafe { p3g_free(slot, dev) };
+                }
+                if !ok {
+                    return;
+                }
+            });
+        }
+    });
+    let done = *turn.0.lock().unwrap();
+    if done == ranges.len() { Ok(()) } else { Err(()) }
 }
 
 /// Ask for transparent huge pages on a big fresh buffer: 512 times fewer first-touch faults as it is filled.
