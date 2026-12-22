@@ -970,13 +970,13 @@ pub fn open_share() -> (usize, f64) {
 }
 
 /// The card takes this share of the rows of matrices of at least 2^28 words (P3GPU_OPEN_MIN_WORDS; P3GPU_OPEN_SHARE,
-/// in percent, default 40): it streams them over PCIe while the CPU sums the rest from memory.
+/// in percent, default 85): it streams them over PCIe while the CPU sums the rest from memory.
 fn open_split(rows: usize, width: usize) -> usize {
     let min = std::env::var("P3GPU_OPEN_MIN_WORDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 28);
     if CPU_ONLY.load(Ordering::Relaxed) || rows * width < min {
         return 0;
     }
-    let pct = std::env::var("P3GPU_OPEN_SHARE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(40).min(100);
+    let pct = std::env::var("P3GPU_OPEN_SHARE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(85).min(100);
     (rows * pct / 100) / 1024 * 1024
 }
 
