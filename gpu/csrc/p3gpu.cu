@@ -49,16 +49,36 @@ FN u32 mmul(u32 a, u32 b) {
     u32 lo = a * b, hi = __umulhi(a, b);
     u32 m = __umulhi(lo * MU, P);
     u32 r = hi - m;
-    return hi < m ? r + P : r;
+    return min(r, r + P);  // r wrapped below zero exactly when hi < m
 #else
     return mred((u64)a * b);
 #endif
 }
 FN u32 madd(u32 a, u32 b) {
     u32 s = a + b;
+#ifdef __CUDA_ARCH__
+    return min(s, s - P);  // s - P wraps above s exactly when s < P
+#else
     return s >= P ? s - P : s;
+#endif
 }
-FN u32 msub(u32 a, u32 b) { return a >= b ? a - b : a + P - b; }
+FN u32 msub(u32 a, u32 b) {
+#ifdef __CUDA_ARCH__
+    u32 d = a - b;
+    return min(d, d + P);
+#else
+    return a >= b ? a - b : a + P - b;
+#endif
+}
+#ifdef __CUDACC__
+// a w for a fixed w given with wm = w MU mod 2^32: the low half of a w MU is then a wm, one multiply fewer.
+__device__ __forceinline__ u32 mmul_pre(u32 a, u32 w, u32 wm) {
+    u32 hi = __umulhi(a, w);
+    u32 m = __umulhi(a * wm, P);
+    u32 r = hi - m;
+    return min(r, r + P);
+}
+#endif
 FN u32 mpow(u32 x, u64 e, u32 one) {
     u32 r = one;
     while (e) {
@@ -69,6 +89,9 @@ FN u32 mpow(u32 x, u64 e, u32 one) {
     return r;
 }
 FN u64 bitrev(u64 x, unsigned bits) {
+#ifdef __CUDA_ARCH__
+    return bits ? __brevll(x) >> (64 - bits) : 0;
+#endif
     u64 r = 0;
     for (unsigned i = 0; i < bits; i++) r |= ((x >> i) & 1) << (bits - 1 - i);
     return r;
@@ -688,10 +711,15 @@ __device__ __forceinline__ void tile_round(u32* t, u32 rows, unsigned top, const
                 if (q & (1 << st)) continue;
                 u32 i0 = base + q * step;
                 u32 kl = i0 & ((1u << llm) - 1);
-                u32 f = TS ? tw[(1u << llm) - 1 + kl] : tw[(((u64)kl << log_s) + lo) << log_stride];
                 u32 a = v[q], b = v[q | (1 << st)];
                 v[q] = madd(a, b);
-                v[q | (1 << st)] = mmul(msub(a, b), f);
+                if (TS) {
+                    uint2 f = ((const uint2*)tw)[(1u << llm) - 1 + kl];
+                    v[q | (1 << st)] = mmul_pre(msub(a, b), f.x, f.y);
+                } else {
+                    u32 f = tw[(((u64)kl << log_s) + lo) << log_stride];
+                    v[q | (1 << st)] = mmul(msub(a, b), f);
+                }
             }
         }
 #pragma unroll
@@ -709,13 +737,15 @@ __device__ __forceinline__ void tile_stages(u32* t, unsigned k, const u32* tw, u
         __syncthreads();
     }
 }
-// The 2^k - 1 twiddles of a tile's stages into shared memory, stage llm's at twl[2^llm - 1 + kl].
+// The 2^k - 1 twiddles of a tile's stages into shared memory, stage llm's at twl[2^llm - 1 + kl], each as
+// {w, w MU} for mmul_pre: 2^(k+1) words.
 __device__ __forceinline__ void tile_twiddles(u32* twl, unsigned k, const u32* tw, unsigned log_n, unsigned log_s,
                                               u64 lo) {
     for (u32 e = threadIdx.x; e + 1 < (1u << k); e += blockDim.x) {
         unsigned llm = 31 - __clz(e + 1);
         u32 kl = e + 1 - (1u << llm);
-        twl[e] = tw[(((u64)kl << log_s) + lo) << (log_n - 1 - llm - log_s)];
+        u32 w = tw[(((u64)kl << log_s) + lo) << (log_n - 1 - llm - log_s)];
+        ((uint2*)twl)[e] = make_uint2(w, w * MU);
     }
 }
 }  // extern "C++"
@@ -737,8 +767,7 @@ __global__ void dif_pass_kernel(u32* x, const u32* tw, unsigned log_n, u64 w, un
                                 unsigned col_groups, TwistSrc src, u64 g0) {
     extern __shared__ u32 t[];
     unsigned log_s = log_top - (k - 1);
-    // the 2^k - 1 twiddles this tile's stages use, stage llm's at twl[2^llm - 1 + kl], read once
-    u32* twl = t + (NTT_TILE << k);
+    u32* twl = t + (NTT_TILE << k);  // the tile's twiddles (tile_twiddles)
     u32 rows = 1u << k;
     u32 gl = blockIdx.x / col_groups;
     u64 c0 = (u64)(blockIdx.x - gl * col_groups) * NTT_TILE;
@@ -746,11 +775,7 @@ __global__ void dif_pass_kernel(u32* x, const u32* tw, unsigned log_n, u64 w, un
     u32 cols = w - c0 < NTT_TILE ? (u32)(w - c0) : NTT_TILE;
     u64 lo = g & ((1u << log_s) - 1);
     u64 base = ((u64)(g >> log_s) << (log_top + 1)) + lo;
-    for (u32 e = threadIdx.x; e + 1 < (1u << k); e += blockDim.x) {
-        unsigned llm = 31 - __clz(e + 1);
-        u32 kl = e + 1 - (1u << llm);
-        twl[e] = tw[(((u64)kl << log_s) + lo) << (log_n - 1 - llm - log_s)];
-    }
+    if (TWS) tile_twiddles(twl, k, tw, log_n, log_s, lo);
     for (u32 e = threadIdx.x; e < rows * NTT_TILE; e += blockDim.x) {
         u32 l = e / NTT_TILE, cc = e % NTT_TILE;
         if (cc >= cols) continue;
@@ -812,10 +837,10 @@ static void ntt_dif_from_src(Slot* c, u32* d, u64 n, u64 w, const u32* dtw, u64 
         static bool attr = false;
         if (!attr) {
             cudaFuncSetAttribute(dif_pass_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (4 << NTT_LOG) * (NTT_TILE + 1));
+                                 (4 << NTT_LOG) * (NTT_TILE + 2));
             attr = true;
         }
-        dif_pass_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * (NTT_TILE + 1), c->s>>>(d, dtw, log_n, w, log_top,
+        dif_pass_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * (NTT_TILE + 2), c->s>>>(d, dtw, log_n, w, log_top,
                                                                                              k, col_groups, src, g0);
         if (cudaGetLastError() != cudaSuccess) c->err = 1;
         static const int prof = getenv("P3GPU_PROFILE_PASSES") != 0;
@@ -1743,7 +1768,8 @@ __global__ void __launch_bounds__(EMIT_THREADS, EMIT_MINB) lde_emit_kernel(const
                                 unsigned added, u32 inv_h, unsigned col_groups, const u32* tl) {
     extern __shared__ u32 t[];
     u32* itl = t + (NTT_TILE << k);  // the inverse pass's twiddles, then the forward pass's
-    u32* ftl = itl + (1u << k);
+    u32* ftl = itl + (2u << k);
+    u32* twl = itl;  // the twist factors, once the inverse pass is done with its twiddles
     u32 rows = 1u << k;
     u32 chunk = blockIdx.x / col_groups;
     unsigned cg = blockIdx.x - chunk * col_groups;
@@ -1778,10 +1804,12 @@ __global__ void __launch_bounds__(EMIT_THREADS, EMIT_MINB) lde_emit_kernel(const
         u64 jr = bitrev(j, added);
         u32 a = mmul(mmul(sp[lo], gp[(jr * lo) & (big - 1)]), inv_h);
         const u32* tlj = tl + (j << k);
+        for (u32 l = threadIdx.x; l < rows; l += blockDim.x) twl[l] = mmul(a, tlj[l]);
+        __syncthreads();
 #pragma unroll
         for (int q = 0; q < EMIT_PER; q++) {
             u32 e = threadIdx.x + q * EMIT_THREADS;
-            t[e] = mmul(coef[q], mmul(a, tlj[e / NTT_TILE]));
+            t[e] = mmul(coef[q], twl[e / NTT_TILE]);
         }
         __syncthreads();
         // the first forward pass of block j: half-sizes 2^(k-1) S .. S
@@ -1804,7 +1832,7 @@ static void dif_passes(Slot* c, u32* d, u64 n, u64 w, const u32* dtw, unsigned l
         unsigned k = (stages + passes - 1) / passes;
         u64 blocks = (n >> k) * col_groups;
         unsigned threads = (1u << k) * NTT_TILE / 2 < NTT_THREADS ? (1u << k) * NTT_TILE / 2 : NTT_THREADS;
-        dif_pass_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * (NTT_TILE + 1), c->s>>>(d, dtw, log_n, w,
+        dif_pass_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * (NTT_TILE + 2), c->s>>>(d, dtw, log_n, w,
                                                                                                  log_top, k, col_groups,
                                                                                                  src, 0);
         if (cudaGetLastError() != cudaSuccess) c->err = 1;
@@ -1962,7 +1990,7 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
     static bool attr = false;
     if (!attr) {
         cudaFuncSetAttribute(lde_emit_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             (4 << NTT_LOG) * (NTT_TILE + 2));
+                             (4 << NTT_LOG) * (NTT_TILE + 4));
         attr = true;
     }
     for (unsigned c0 = 0; c0 < W && !c->err; c0 += slice_cols) {
@@ -1983,7 +2011,7 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
             break;
         }
         unsigned threads = EMIT_THREADS;
-        lde_emit_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * (NTT_TILE + 2), c->s>>>(
+        lde_emit_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * (NTT_TILE + 4), c->s>>>(
             tmp, cw, out, W, c0, log_h, k, itw, gp, sp, gp, added_bits, inv_h, col_groups, tl);
         step("fused pass");
         // Waiting for each slice keeps runs steady: queued back to back, about half the processes ran this phase at
@@ -2007,17 +2035,17 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
         static bool fattr = false;
         if (!fattr) {
             cudaFuncSetAttribute(last_pass_leaf_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (4 << NTT_LOG) * (FL_S + 1));
+                                 (4 << NTT_LOG) * (FL_S + 2));
             cudaFuncSetAttribute(last_pass_leaf_pf_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (4 << NTT_LOG) * (FL_C + 1));
+                                 (4 << NTT_LOG) * (FL_C + 2));
             fattr = true;
         }
         static const int pf = getenv("P3GPU_FL_NOPF") == 0;
         if (!c->err && pf) {
-            last_pass_leaf_pf_kernel<<<(unsigned)(big >> NTT_LOG), FL_THREADS, (size_t)(4 << NTT_LOG) * (FL_C + 1),
+            last_pass_leaf_pf_kernel<<<(unsigned)(big >> NTT_LOG), FL_THREADS, (size_t)(4 << NTT_LOG) * (FL_C + 2),
                                        c->s>>>(out, gp, ilog2(big), W, lv);
         } else if (!c->err) {
-            last_pass_leaf_kernel<<<(unsigned)(big >> NTT_LOG), FL_THREADS, (size_t)(4 << NTT_LOG) * (FL_S + 1), c->s>>>(
+            last_pass_leaf_kernel<<<(unsigned)(big >> NTT_LOG), FL_THREADS, (size_t)(4 << NTT_LOG) * (FL_S + 2), c->s>>>(
                 out, gp, ilog2(big), W, lv);
         }
         if (!c->err) {

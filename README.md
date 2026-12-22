@@ -58,15 +58,19 @@ strongest CPU measured on this table. Every attempt is logged, kept or not.
 | plus NTT stages 3 at a time in registers | from inputs | 23.306 | 0.728 | 32.0 |
 | RTX 5090, same code (baseline on the new card) | from inputs | 35.353 | 0.294 | 48.4 |
 | last forward pass fused with the leaf hashes; shared twiddle tables; 32-bit Montgomery multiply; two emit blocks per SM | from inputs | 45.492 | 0.297 | 62.3 |
+| twiddles stored with their Montgomery partner (3 multiplies a butterfly), branch-free reductions | from inputs | 46.572 | 0.296 | 63.8 |
 
-Where the 0.091 s of the last attempt (RTX 5090) goes: inputs to the card under 0.001 s; per column slice (two of
-them) the table 0.003 s, the inverse NTT's first pass 0.008 s and the fused emit pass 0.017 s; then one pass over
+Where the 0.089 s of the last attempt (RTX 5090) goes: inputs to the card under 0.001 s; per column slice (two of
+them) the table 0.003 s, the inverse NTT's first pass 0.008 s and the fused emit pass 0.016 s; then one pass over
 the whole LDE that does the last forward NTT stages and the leaf hashes together, 0.035 s; the tree above the
-leaves under 0.001 s. All of it moves about 83 GB through device memory, 0.046 s at the card's 1.79 TB/s, so the
-card's limit for this table is about twice the current speed.
+leaves under 0.001 s. All of it moves about 83 GB through device memory. This card copies at 1.50 TB/s measured
+(cudaMemcpy and a plain copy kernel; 1.69 TB/s reading only, 1.79 TB/s on paper), so moving 83 GB takes 0.055 s:
+the current 0.089 s is 62% of that, and about 75 billion cells/s is this card's ceiling for this table.
 
-What the tests showed on the way (timings with a pass's stores or arithmetic removed): the passes that do the
-most arithmetic are limited by arithmetic and by the SM waiting on its own loads, not by memory bandwidth. Wider
+What the tests showed on the way (timings with a pass's stores or arithmetic removed): the emit pass, which does
+three NTTs per tile, is limited by arithmetic and by the SM waiting on its own loads; the last pass is limited by
+its memory traffic (removing its hashing or its NTT changes nothing, removing its stores saves 10 ms), and it reads
+only 64 bytes per row at a time. Wider
 reads (16 columns, 64 bytes a row) gained 2%; shared twiddle tables and the 32-bit multiply gained 10%; letting
 two blocks share an SM, so one computes while the other loads, gained 4% more.
 
@@ -83,10 +87,10 @@ table at 0.84 billion cells/s.
 ```mermaid
 xychart-beta
     title "Billion extended cells per second, attempt by attempt (bars: GPU, line: CPU)"
-    x-axis "attempt" [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]
-    y-axis "billion cells/s" 0 --> 53
-    bar [0.344,0.332,1.999,2.408,4.744,5.343,6.044,13.772,15.546,15.530,18.896,19.063,15.059,23.281,23.306,35.353,45.492,45.405]
-    line [0.440,0.448,0.767,0.764,0.770,0.823,0.777,0.719,0.730,0.747,0.730,0.726,0.732,0.745,0.728,0.294,0.297,0.296]
+    x-axis "attempt" [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+    y-axis "billion cells/s" 0 --> 54
+    bar [0.344,0.332,1.999,2.408,4.744,5.343,6.044,13.772,15.546,15.530,18.896,19.063,15.059,23.281,23.306,35.353,45.492,45.405,46.572]
+    line [0.440,0.448,0.767,0.764,0.770,0.823,0.777,0.719,0.730,0.747,0.730,0.726,0.732,0.745,0.728,0.294,0.297,0.296,0.296]
 ```
 <!-- end chart -->
 
