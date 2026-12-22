@@ -65,7 +65,8 @@ pub(crate) fn hooks() -> Option<&'static DeviceHooks> {
 pub struct DeviceLeaves<F> {
     pub(crate) handle: u64,
     pub(crate) dims: Vec<Dimensions>,
-    host: AtomicPtr<Vec<RowMajorMatrix<F>>>,
+    /// Matrices copied back, each the first time it is asked for.
+    host: Vec<AtomicPtr<RowMajorMatrix<F>>>,
 }
 
 impl<F> fmt::Debug for DeviceLeaves<F> {
@@ -76,35 +77,29 @@ impl<F> fmt::Debug for DeviceLeaves<F> {
 
 impl<F> DeviceLeaves<F> {
     pub(crate) fn new(handle: u64, dims: Vec<Dimensions>) -> Self {
-        Self { handle, dims, host: AtomicPtr::new(core::ptr::null_mut()) }
+        let host = dims.iter().map(|_| AtomicPtr::new(core::ptr::null_mut())).collect();
+        Self { handle, dims, host }
     }
 }
 
 impl<F: Clone + Send + Sync> DeviceLeaves<F> {
-    /// The matrices, downloaded the first time.
-    pub(crate) fn host(&self) -> &Vec<RowMajorMatrix<F>> {
-        let p = self.host.load(Ordering::Acquire);
+    /// Matrix i, downloaded the first time.
+    pub(crate) fn host_mat(&self, i: usize) -> &RowMajorMatrix<F> {
+        let p = self.host[i].load(Ordering::Acquire);
         if !p.is_null() {
             // Set once below and freed only on drop.
             return unsafe { &*p };
         }
         assert_eq!(core::mem::size_of::<F>(), 4, "device leaves hold 32-bit field elements");
         let hooks = hooks().expect("device leaves without device hooks");
-        let mats: Vec<RowMajorMatrix<F>> = self
-            .dims
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                let mut w = alloc::vec![0u32; d.height * d.width];
-                assert!((hooks.download)(self.handle, i, &mut w), "device download failed");
-                let mut w = core::mem::ManuallyDrop::new(w);
-                // Same size and alignment; the words are field elements the device computed.
-                let v = unsafe { Vec::from_raw_parts(w.as_mut_ptr().cast::<F>(), w.len(), w.capacity()) };
-                RowMajorMatrix::new(v, d.width)
-            })
-            .collect();
-        let b = Box::into_raw(Box::new(mats));
-        match self.host.compare_exchange(core::ptr::null_mut(), b, Ordering::AcqRel, Ordering::Acquire) {
+        let d = &self.dims[i];
+        let mut w = alloc::vec![0u32; d.height * d.width];
+        assert!((hooks.download)(self.handle, i, &mut w), "device download failed");
+        let mut w = core::mem::ManuallyDrop::new(w);
+        // Same size and alignment; the words are field elements the device computed.
+        let v = unsafe { Vec::from_raw_parts(w.as_mut_ptr().cast::<F>(), w.len(), w.capacity()) };
+        let b = Box::into_raw(Box::new(RowMajorMatrix::new(v, d.width)));
+        match self.host[i].compare_exchange(core::ptr::null_mut(), b, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => unsafe { &*b },
             Err(other) => {
                 drop(unsafe { Box::from_raw(b) });
@@ -113,13 +108,13 @@ impl<F: Clone + Send + Sync> DeviceLeaves<F> {
         }
     }
 
-    /// Rows `(matrix, row)`, each as field elements.
+    /// The matrices, each downloaded the first time.
+    pub(crate) fn host(&self) -> Vec<&RowMajorMatrix<F>> {
+        (0..self.dims.len()).map(|i| self.host_mat(i)).collect()
+    }
+
+    /// Rows `(matrix, row)`, each as field elements, read from the device.
     pub(crate) fn rows(&self, req: &[(usize, usize)]) -> Vec<Vec<F>> {
-        let p = self.host.load(Ordering::Acquire);
-        if !p.is_null() {
-            let mats = unsafe { &*p };
-            return req.iter().map(|&(m, r)| mats[m].row_slice(r).unwrap().to_vec()).collect();
-        }
         let hooks = hooks().expect("device leaves without device hooks");
         let total: usize = req.iter().map(|&(m, _)| self.dims[m].width).sum();
         let mut w = alloc::vec![0u32; total];
@@ -142,9 +137,11 @@ impl<F: Clone + Send + Sync> DeviceLeaves<F> {
 
 impl<F> Drop for DeviceLeaves<F> {
     fn drop(&mut self) {
-        let p = *self.host.get_mut();
-        if !p.is_null() {
-            drop(unsafe { Box::from_raw(p) });
+        for p in &mut self.host {
+            let p = *p.get_mut();
+            if !p.is_null() {
+                drop(unsafe { Box::from_raw(p) });
+            }
         }
         if let Some(h) = hooks() {
             (h.free)(self.handle);

@@ -122,6 +122,11 @@ pub trait Mmcs<T: Send + Sync + Clone>: Clone {
     /// A vector of references to the committed matrices.
     fn get_matrices<'a, M: Matrix<T>>(&self, prover_data: &'a Self::ProverData<M>) -> Vec<&'a M>;
 
+    /// Added in this copy (pq-zk/vendor): one committed matrix. A tree kept on a device copies back only that one.
+    fn get_matrix<'a, M: Matrix<T>>(&self, prover_data: &'a Self::ProverData<M>, idx: usize) -> &'a M {
+        self.get_matrices(prover_data)[idx]
+    }
+
     /// Added in this copy (pq-zk/vendor): compute the LDEs of `jobs` and commit to them elsewhere, such as on
     /// a GPU, leaving the LDEs there. The result must equal `commit` of the same LDEs. `None` leaves the work
     /// to the caller (the default).
@@ -259,6 +264,10 @@ impl<T: Send + Sync + Clone, M: Mmcs<T>> Mmcs<T> for &M {
         prover_data: &'a Self::ProverData<Mat>,
     ) -> Vec<&'a Mat> {
         (**self).get_matrices(prover_data)
+    }
+
+    fn get_matrix<'a, Mat: Matrix<T>>(&self, prover_data: &'a Self::ProverData<Mat>, idx: usize) -> &'a Mat {
+        (**self).get_matrix(prover_data, idx)
     }
 
     fn verify_batch(

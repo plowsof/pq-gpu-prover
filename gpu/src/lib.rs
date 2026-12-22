@@ -1271,11 +1271,11 @@ pub fn host_backed_mats() -> usize {
 
 /// Resident mode for proofs whose tables do not all fit on the device: matrices with no room are kept in host
 /// memory (set_host_backed) and BLAKE2s tables of at least 2^20 rows are rebuilt from their inputs whenever
-/// read (enable_rebuild). P3GPU_RESIDENT_GB sets how much stays on the device (default 8 here), leaving the rest
+/// read (enable_rebuild). P3GPU_RESIDENT_GB sets how much stays on the device (default 4 here), leaving the rest
 /// for the passes over rebuilt tables; P3GPU_REBUILD_MIN_ROWS the smallest table rebuilt (to test small proofs).
 pub fn enable_rebuild_mode() {
     if std::env::var_os("P3GPU_RESIDENT_GB").is_none() {
-        RESIDENT_MAX.store(8 << 30, Ordering::SeqCst);
+        RESIDENT_MAX.store(4 << 30, Ordering::SeqCst);
     }
     enable_resident();
     set_host_backed(true);
