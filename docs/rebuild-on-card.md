@@ -160,9 +160,31 @@ Notes:
 - Stand-in: the prover copied every trace before committing, the 66 GB table too (1.6 s). The table's inputs are now
   taken from it first and zeros are committed in its place; a stand-in the card does not commit stops the proof
   (`P3GPU_COPY_TRACES=1` copies as before).
-- Peak host memory is set by the circuit run building the table (step 5), not by the prover.
 - The extension (NTT) reaches about 35 to 40% of the card's memory bandwidth (*estimate* from bytes moved and pass
   times); the leaves, quotient and query-rows passes all depend on it.
+
+**Step 5, done (22 December 2026).** The circuit hands over the table's last 16 columns alone, the bus columns
+(`set_blake2s_bus_trace` in the Plonky3-recursion fork, branch `blake2s-bus-trace`): 0.5 GB. They hold every
+compression's input and output halves, so they determine the other 1,952 columns, and they are the only columns the
+lookups read. The prover takes the inputs from them and commits zeros as a stand-in; a card that does not take the
+table has it made whole again on the CPU. 42-transfer leaf, both ways on one box (RTX 3090 + EPYC 7443, 23 cores; a
+slower one than step 4's), *measured*:
+
+| handed over | proved in | peak host memory |
+|---|---|---|
+| the whole table | 29.8 s | 176.1 GB |
+| its 16 bus columns | 29.1 s, 29.8 s | 137.7 GB |
+
+The gain is memory, not time: building the circuit's tables went from 1.6 s to 1.0 s. It is 38 GB and not 66
+because the table's padding rows (41% of them) were never written, so never held.
+
+Checks: the bus columns equal the full table's last 16 (the fork's test); the 8-transfer leaf's five quotients equal
+the CPU's; the 8-transfer leaf also proves and verifies with the table made whole on the CPU
+(`P3GPU_COPY_TRACES=1`); the `rebuild_pcs` proof is unchanged.
+
+Memory sampled five times a second: 25 GB while the circuit is built and run, 52 GB while the prover is prepared, 73
+GB at the main commit, 85 GB at the permutation commit, then a peak of 136 GB in the quotient step, 108 GB of it held
+until the proof ends. The quotient step is what to cut next.
 
 ## What it could give (*estimate*)
 
@@ -172,7 +194,7 @@ Notes:
 | openings | about 11 s | about 2 to 4 s (two passes) |
 | quotient | about 12.6 s | about the same, more with overlap, less with a better constraint compiler |
 | 42-transfer leaf | 51.8 s | about 20 to 30 s (*measured* after step 4: 28.1 s) |
-| host memory per leaf | about 300 GiB | under 170 GiB after step 4 (*measured*: 176 GB), much less after step 5 |
+| host memory per leaf | about 300 GiB | under 170 GiB after step 4 (*measured*: 176 GB), *measured* after step 5: 138 GB |
 
 Lower host memory matters as much as time: leaves would fit far cheaper machines.
 
