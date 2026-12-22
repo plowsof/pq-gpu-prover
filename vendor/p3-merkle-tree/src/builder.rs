@@ -342,7 +342,7 @@ where
                 .zip(&layers)
                 .map(|(w, layer)| {
                     assert_eq!(w.len(), layer.padded * dw, "tree hook returned a wrong layer");
-                    w.chunks_exact(dw).map(crate::gpu_hook::to_digest::<PW::Value, DIGEST_ELEMS>).collect()
+                    crate::gpu_hook::to_digests::<PW::Value, DIGEST_ELEMS>(w)
                 })
                 .collect(),
         )

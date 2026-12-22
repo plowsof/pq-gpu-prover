@@ -276,6 +276,7 @@ pub fn enable() {
     init();
     limit_quotients();
     set_lde_hook(Some(lde_hook));
+    p3_dft::gpu_hook::set_release_hook(Some(release_later));
     set_tree_hook(Some(tree_hook));
     set_quotient_hook(Some(quotient_hook));
 }
@@ -288,6 +289,7 @@ pub fn disable() {
     p3_fri::gpu_hook::set_release_hook(None);
     p3_batch_stark::gpu_hook::set_commit_quotient_evals(false);
     set_lde_hook(None);
+    p3_dft::gpu_hook::set_release_hook(None);
     set_tree_hook(None);
     set_quotient_hook(None);
 }
