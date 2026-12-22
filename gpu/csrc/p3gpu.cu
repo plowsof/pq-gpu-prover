@@ -752,9 +752,8 @@ u32* p3g_alloc(u32 si, u64 words) {
 // Free device memory in bytes (the CPU build: as much as the machine has, here taken as unlimited).
 u64 p3g_mem_free(void) {
 #ifdef __CUDACC__
-    // memory freed back to the pool counts as free: hand it back to the device first
+    // memory freed back to the pool counts as free: hand what is unused back to the device first
     cudaMemPool_t pool;
-    cudaDeviceSynchronize();
     if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess) cudaMemPoolTrimTo(pool, 0);
     size_t f = 0, t = 0;
     if (cudaMemGetInfo(&f, &t) != cudaSuccess) { cudaGetLastError(); return 0; }

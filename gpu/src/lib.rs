@@ -353,7 +353,8 @@ fn lde_hook(req: &LdeRequest<'_>) -> Option<Vec<u32>> {
     // A matrix whose input and LDE do not both fit on the card goes through in column slices.
     let need = (h + (h << req.added_bits)) * req.width * 4;
     let forced = std::env::var("P3GPU_LDE_SLICE_COLS").ok().and_then(|v| v.parse::<usize>().ok());
-    if forced.is_some() || need as u64 > unsafe { p3g_mem_free() } / 10 * 8 {
+    // (free memory is read only for big matrices: smaller ones go whole, and fall back to slices if that fails)
+    if forced.is_some() || (need > 1 << 30 && need as u64 > unsafe { p3g_mem_free() } / 10 * 8) {
         return lde_sliced(req, h, forced);
     }
     let t0 = std::time::Instant::now();
