@@ -189,6 +189,7 @@ static void h2d(Slot* c, void* d, const void* h, size_t b) {
 static void d2h(Slot* c, void* h, const void* d, size_t b) {
     if (!d || cudaMemcpyAsync(h, d, b, cudaMemcpyDeviceToHost, c->s) != cudaSuccess) c->err = 1;
 }
+static void dsync(Slot* c);
 // Host threads that gather into (or scatter out of) a stage buffer.
 #define COL_THREADS 16
 extern "C++" {
