@@ -1085,7 +1085,7 @@ where
             chunk /= 2;
         }
         if chunk < quotient_size
-            && (chunk < 1024 || (perm_w > 0 && opt_permutation_on_quotient_domain.map(|m| m.height()) != Some(quotient_size)))
+            && (!crate::gpu_hook::quotient_rows() || chunk < 1024 || (perm_w > 0 && opt_permutation_on_quotient_domain.map(|m| m.height()) != Some(quotient_size)))
         {
             return None;
         }

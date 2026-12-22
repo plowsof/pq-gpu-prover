@@ -107,6 +107,18 @@ pub(crate) fn max_words() -> usize {
     MAX_WORDS.load(Ordering::SeqCst)
 }
 
+static ROWS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// With `on`, quotients bigger than set_max_words allows go to the hook in pieces of rows; otherwise they stay on
+/// the CPU.
+pub fn set_quotient_rows(on: bool) {
+    ROWS.store(on, Ordering::SeqCst);
+}
+
+pub(crate) fn quotient_rows() -> bool {
+    ROWS.load(Ordering::SeqCst)
+}
+
 /// Returns the quotient, `rows` extension values of D words, or None to leave it to the CPU.
 pub type QuotientHook = fn(&QuotientRequest<'_>) -> Option<Vec<u32>>;
 

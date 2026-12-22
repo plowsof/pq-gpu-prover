@@ -189,6 +189,99 @@ static void h2d(Slot* c, void* d, const void* h, size_t b) {
 static void d2h(Slot* c, void* h, const void* d, size_t b) {
     if (!d || cudaMemcpyAsync(h, d, b, cudaMemcpyDeviceToHost, c->s) != cudaSuccess) c->err = 1;
 }
+// Host threads that gather into (or scatter out of) a stage buffer.
+#define COL_THREADS 16
+extern "C++" {
+template <class Fn>
+static void par_for(u64 n, Fn f) {
+    u64 per = (n + COL_THREADS - 1) / COL_THREADS;
+    std::thread th[COL_THREADS];
+    int k = 0;
+    for (u64 a = 0; a < n; a += per, k++) {
+        u64 b = a + per < n ? a + per : n;
+        th[k] = std::thread([=] { f(a, b); });
+    }
+    for (int i = 0; i < k; i++) th[i].join();
+}
+}
+static bool stages(Slot* c) {
+    for (int k = 0; k < 2; k++) {
+        if (!c->stage[k]) {
+            if (cudaMallocHost(&c->stage[k], STAGE_BYTES) != cudaSuccess ||
+                cudaEventCreateWithFlags(&c->staged[k], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                c->stage[k] = 0;
+                return false;
+            }
+            cudaEventRecord(c->staged[k], c->s);
+        }
+    }
+    return true;
+}
+// Columns c0 .. c0 + cw of a host matrix (pitch words a row) to a device matrix of rows x cw, through the slot's
+// two stage buffers: host threads gather rows into one while the other crosses PCIe.
+static void h2d_cols(Slot* c, u32* d, const u32* src, u64 rows, u64 pitch, u64 c0, u64 cw) {
+    if (!d) { c->err = 1; return; }
+    if (!rows || !cw) return;
+    if (!stages(c)) {
+        if (cudaMemcpy2DAsync(d, cw * 4, src + c0, pitch * 4, cw * 4, rows, cudaMemcpyHostToDevice, c->s) != cudaSuccess)
+            c->err = 1;
+        return;
+    }
+    u64 per = STAGE_BYTES / (cw * 4);
+    if (!per) per = 1;
+    int k = 0;
+    for (u64 r0 = 0; r0 < rows && !c->err; r0 += per, k ^= 1) {
+        u64 n = rows - r0 < per ? rows - r0 : per;
+        if (cudaEventSynchronize(c->staged[k]) != cudaSuccess) { c->err = 1; break; }
+        u32* st = (u32*)c->stage[k];
+        if (cw == pitch)
+            par_for(n, [=](u64 a, u64 b) { memcpy(st + a * cw, src + (r0 + a) * pitch, (b - a) * cw * 4); });
+        else
+            par_for(n, [=](u64 a, u64 b) {
+                for (u64 r = a; r < b; r++) memcpy(st + r * cw, src + (r0 + r) * pitch + c0, cw * 4);
+            });
+        if (cudaMemcpyAsync(d + r0 * cw, st, n * cw * 4, cudaMemcpyHostToDevice, c->s) != cudaSuccess) c->err = 1;
+        cudaEventRecord(c->staged[k], c->s);
+    }
+}
+// A device matrix of rows x cw into columns c0 .. c0 + cw of a host matrix (pitch words a row): the card copies a
+// piece into one stage buffer while host threads scatter the piece before out of the other.
+static void d2h_cols(Slot* c, u32* dst, u64 pitch, u64 c0, const u32* d, u64 rows, u64 cw) {
+    if (!d) { c->err = 1; return; }
+    if (!rows || !cw) return;
+    if (!stages(c)) {
+        if (cudaMemcpy2DAsync(dst + c0, pitch * 4, d, cw * 4, cw * 4, rows, cudaMemcpyDeviceToHost, c->s) != cudaSuccess)
+            c->err = 1;
+        dsync(c);
+        return;
+    }
+    u64 per = STAGE_BYTES / (cw * 4);
+    if (!per) per = 1;
+    u64 pieces = (rows + per - 1) / per;
+    auto issue = [&](u64 i) {
+        u64 r0 = i * per, n = rows - r0 < per ? rows - r0 : per;
+        int k = i & 1;
+        if (cudaMemcpyAsync(c->stage[k], d + r0 * cw, n * cw * 4, cudaMemcpyDeviceToHost, c->s) != cudaSuccess) c->err = 1;
+        cudaEventRecord(c->staged[k], c->s);
+    };
+    issue(0);
+    for (u64 i = 0; i < pieces && !c->err; i++) {
+        // the other buffer was scattered in the step before
+        if (i + 1 < pieces) issue(i + 1);
+        int k = i & 1;
+        if (cudaEventSynchronize(c->staged[k]) != cudaSuccess) { c->err = 1; break; }
+        u64 r0 = i * per, n = rows - r0 < per ? rows - r0 : per;
+        const u32* st = (const u32*)c->stage[k];
+        if (cw == pitch)
+            par_for(n, [=](u64 a, u64 b) { memcpy(dst + (r0 + a) * pitch, st + a * cw, (b - a) * cw * 4); });
+        else
+            par_for(n, [=](u64 a, u64 b) {
+                for (u64 r = a; r < b; r++) memcpy(dst + (r0 + r) * pitch + c0, st + r * cw, cw * 4);
+            });
+    }
+    dsync(c);
+}
 static void dzero(Slot* c, void* d, size_t b) {
     if (!d || cudaMemsetAsync(d, 0, b, c->s) != cudaSuccess) c->err = 1;
 }
@@ -217,6 +310,12 @@ static void* dalloc(Slot*, size_t bytes) { return malloc(bytes ? bytes : 4); }
 static void dfree(Slot*, void* p) { free(p); }
 static void h2d(Slot*, void* d, const void* h, size_t b) { memcpy(d, h, b); }
 static void d2h(Slot*, void* h, const void* d, size_t b) { memcpy(h, d, b); }
+static void h2d_cols(Slot*, u32* d, const u32* src, u64 rows, u64 pitch, u64 c0, u64 cw) {
+    for (u64 r = 0; r < rows; r++) memcpy(d + r * cw, src + r * pitch + c0, cw * 4);
+}
+static void d2h_cols(Slot*, u32* dst, u64 pitch, u64 c0, const u32* d, u64 rows, u64 cw) {
+    for (u64 r = 0; r < rows; r++) memcpy(dst + r * pitch + c0, d + r * cw, cw * 4);
+}
 static void dzero(Slot*, void* d, size_t b) { memset(d, 0, b); }
 static void dsync(Slot*) {}
 static void* halloc_pinned(size_t b) { return malloc(b); }
@@ -651,6 +750,10 @@ u32* p3g_alloc(u32 si, u64 words) {
 // Free device memory in bytes (the CPU build: as much as the machine has, here taken as unlimited).
 u64 p3g_mem_free(void) {
 #ifdef __CUDACC__
+    // memory freed back to the pool counts as free: hand it back to the device first
+    cudaMemPool_t pool;
+    cudaDeviceSynchronize();
+    if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess) cudaMemPoolTrimTo(pool, 0);
     size_t f = 0, t = 0;
     if (cudaMemGetInfo(&f, &t) != cudaSuccess) { cudaGetLastError(); return 0; }
     return f;
@@ -1054,34 +1157,11 @@ struct TwistInPlaceK {
     }
 };
 
-// Coset LDE of h rows by w columns (evaluations on the subgroup of size h) onto shift * K, |K| = h << added.
-// Output: (h << added) rows in bit-reversed order, as Plonky3's Radix2DitParallel stores them.
-// The result is left in the slot's page-locked buffer; *out points to it until the slot's next call.
-// With keep set, the output also stays on the device: *dev_out, freed by the caller with p3g_free. With out_buf
-// null nothing is copied back.
-// Non-zero on failure (out of device memory, say): nothing is left allocated, and the caller uses the CPU.
-int p3g_lde(u32 si, const u32* in, u64 h, u64 w, unsigned added_bits, u32 shift, u32 g_small, u32 g_big, u32 one,
-            u32** out_buf, int keep, u32** dev_out) {
-    Slot* c = slot(si);
-    c->err = 0;
-    unsigned log_h = 0;
-    while ((1ull << log_h) < h) log_h++;
+// The LDE kernels of p3g_lde on a device input d (h x w, freed here), the output (big x w) allocated here, or the
+// last block of inplace when that is given (c->err set on failure; the caller frees what is returned).
+static u32* lde_kernels(Slot* c, u32* d, u32* inplace, u64 h, u64 w, unsigned log_h, unsigned added_bits, u32 shift,
+                        u32 g_small, u32 g_big, u32 one) {
     u64 big = h << added_bits;
-
-    double t0 = now_s();
-    u32* d;
-    u32* inplace = 0;  // the LDE's buffer when the input is already its last block
-    if (c->dev_in) {
-        d = c->dev_in;
-        inplace = c->dev_big;
-        c->dev_in = 0;
-        c->dev_big = 0;
-    } else {
-        d = (u32*)dalloc(c, h * w * 4);
-        h2d(c, d, in, h * w * 4);
-    }
-    double t1 = now_s();
-    c->t[0] += t1 - t0;
     // inverse NTT: twiddles of g_small^-1 = g_small^(h-1)
     static const int prof = getenv("P3GPU_PROFILE") != 0;
     double pa = 0, pb = 0, pc = 0;
@@ -1129,6 +1209,38 @@ int p3g_lde(u32 si, const u32* in, u64 h, u64 w, unsigned added_bits, u32 shift,
     if (prof)
         fprintf(stderr, "p3gpu lde 2^%u x %llu: inverse NTT %.3f s, twist %.3f s, forward NTT %.3f s\n", log_h,
                 (unsigned long long)w, pb - pa, pc - pb, now_s() - pc);
+    return dbig;
+}
+
+// Coset LDE of h rows by w columns (evaluations on the subgroup of size h) onto shift * K, |K| = h << added.
+// Output: (h << added) rows in bit-reversed order, as Plonky3's Radix2DitParallel stores them.
+// The result is left in the slot's page-locked buffer; *out points to it until the slot's next call.
+// With keep set, the output also stays on the device: *dev_out, freed by the caller with p3g_free. With out_buf
+// null nothing is copied back.
+// Non-zero on failure (out of device memory, say): nothing is left allocated, and the caller uses the CPU.
+int p3g_lde(u32 si, const u32* in, u64 h, u64 w, unsigned added_bits, u32 shift, u32 g_small, u32 g_big, u32 one,
+            u32** out_buf, int keep, u32** dev_out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    unsigned log_h = 0;
+    while ((1ull << log_h) < h) log_h++;
+    u64 big = h << added_bits;
+
+    double t0 = now_s();
+    u32* d;
+    u32* inplace = 0;  // the LDE's buffer when the input is already its last block
+    if (c->dev_in) {
+        d = c->dev_in;
+        inplace = c->dev_big;
+        c->dev_in = 0;
+        c->dev_big = 0;
+    } else {
+        d = (u32*)dalloc(c, h * w * 4);
+        h2d(c, d, in, h * w * 4);
+    }
+    double t1 = now_s();
+    c->t[0] += t1 - t0;
+    u32* dbig = lde_kernels(c, d, inplace, h, w, log_h, added_bits, shift, g_small, g_big, one);
     double t2 = now_s();
     c->t[1] += t2 - t1;
     if (out_buf) {
@@ -1137,6 +1249,36 @@ int p3g_lde(u32 si, const u32* in, u64 h, u64 w, unsigned added_bits, u32 shift,
         if (out) d2h(c, out, dbig, big * w * 4);
         dsync(c);
     }
+    if (keep && !c->err) {
+        *dev_out = dbig;
+    } else {
+        dfree(c, dbig);
+        if (keep) *dev_out = 0;
+    }
+    c->t[2] += now_s() - t2;
+    return c->err;
+}
+
+// p3g_lde of columns c0 .. c0 + w of a host matrix of h rows (in_pitch words a row), the LDE written straight into
+// the same columns of out (big rows, out_pitch words a row): no page-locked copy of the whole output, the copies
+// both ways going through the slot's stage buffers. keep and dev_out as for p3g_lde. Non-zero on failure.
+int p3g_lde_cols(u32 si, const u32* in, u64 h, u64 in_pitch, u64 c0, u64 w, unsigned added_bits, u32 shift,
+                 u32 g_small, u32 g_big, u32 one, u32* out, u64 out_pitch, int keep, u32** dev_out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    unsigned log_h = 0;
+    while ((1ull << log_h) < h) log_h++;
+    u64 big = h << added_bits;
+    double t0 = now_s();
+    u32* d = (u32*)dalloc(c, h * w * 4);
+    h2d_cols(c, d, in, h, in_pitch, c0, w);
+    double t1 = now_s();
+    c->t[0] += t1 - t0;
+    u32* dbig = lde_kernels(c, d, 0, h, w, log_h, added_bits, shift, g_small, g_big, one);
+    double t2 = now_s();
+    c->t[1] += t2 - t1;
+    if (out && !c->err) d2h_cols(c, out, out_pitch, c0, dbig, big, w);
+    dsync(c);
     if (keep && !c->err) {
         *dev_out = dbig;
     } else {
