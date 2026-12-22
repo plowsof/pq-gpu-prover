@@ -318,7 +318,16 @@ fn quotient_split(rows: usize) -> usize {
     if k >= rows { rows } else { k / 65536 * 65536 }
 }
 
+/// Quotient programs with more registers than the kernels' interpreter has stay on the CPU (quotient_hook refuses
+/// them), and the prover then does not copy their traces out first.
+fn limit_registers() {
+    let (mut nb, mut ne) = (0u32, 0u32);
+    unsafe { p3g_quotient_limits(&mut nb, &mut ne) };
+    p3_batch_stark::gpu_hook::set_max_registers(nb as usize, ne as usize);
+}
+
 fn limit_quotients() {
+    limit_registers();
     p3_batch_stark::gpu_hook::set_quotient_split(Some(quotient_split));
     p3_batch_stark::gpu_hook::set_quotient_rows(std::env::var_os("P3GPU_QUOTIENT_ROWS").is_some());
     if let Some(v) = std::env::var("P3GPU_QUOTIENT_MAX_WORDS").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -360,6 +369,7 @@ pub fn disable() {
 /// Only the quotient through the kernels, LDEs and trees on the CPU: for tests.
 pub fn enable_quotient_only() {
     init();
+    limit_registers();
     set_lde_hook(None);
     set_tree_hook(None);
     set_quotient_hook(Some(quotient_hook));
@@ -1007,6 +1017,13 @@ fn quotient_hook(req: &QuotientRequest<'_>) -> Option<Vec<u32>> {
         if req.field != type_name::<F>() || req.challenge != type_name::<EF>() || req.ext_degree != d
             || req.base_regs > nb || req.ext_regs > ne
         {
+            if std::env::var_os("P3GPU_STATS").is_some() {
+                eprintln!(
+                    "quotient on the CPU: {} rows, main width {}, {} base and {} extension registers (the card's program \
+                     has {nb} and {ne})",
+                    req.rows, req.main_width, req.base_regs, req.ext_regs
+                );
+            }
             return None;
         }
         return quotient_from_device(req, dev);
@@ -2918,6 +2935,7 @@ static DEVICE_HOOKS: p3_merkle_tree::device::DeviceHooks = p3_merkle_tree::devic
     rows: dev_rows,
     siblings: dev_siblings,
     download: dev_download,
+    lend: mat_host,
     free: dev_free,
 };
 
@@ -2934,6 +2952,7 @@ fn release_later(what: Box<dyn std::any::Any + Send>) {
 
 pub fn enable_resident() {
     init();
+    limit_registers();
     if let Some(gb) = std::env::var("P3GPU_RESIDENT_GB").ok().and_then(|v| v.parse::<usize>().ok()) {
         RESIDENT_MAX.store(gb << 30, Ordering::SeqCst);
     }

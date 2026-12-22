@@ -1287,6 +1287,9 @@ where
             permutation_challenges,
             permutation_vals,
         )?;
+        if !crate::gpu_hook::registers_fit(&prog) {
+            return None;
+        }
         // rows r0 .. r0 + n of a matrix, wrapping around its height
         let gather = |m: &Mat, r0: usize, n: usize| -> Vec<Val<SC>> {
             let (h, w) = (m.height(), m.width());

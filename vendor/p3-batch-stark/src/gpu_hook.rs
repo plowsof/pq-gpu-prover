@@ -230,6 +230,21 @@ pub fn hook() -> Option<QuotientHook> {
     }
 }
 
+static MAX_BASE_REGS: AtomicUsize = AtomicUsize::new(usize::MAX);
+static MAX_EXT_REGS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// The most registers a quotient program may have for the hook to take it: a bigger one stays on the CPU, and its
+/// traces are not copied out for the hook.
+pub fn set_max_registers(base: usize, ext: usize) {
+    MAX_BASE_REGS.store(base, Ordering::SeqCst);
+    MAX_EXT_REGS.store(ext, Ordering::SeqCst);
+}
+
+pub(crate) fn registers_fit<F, EF>(prog: &Program<F, EF>) -> bool {
+    prog.base_regs as usize <= MAX_BASE_REGS.load(Ordering::SeqCst)
+        && prog.ext_regs as usize <= MAX_EXT_REGS.load(Ordering::SeqCst)
+}
+
 /// A trace about to be committed. It may be narrower than its table, and then holds the table's last columns, from
 /// which a hook can make the others.
 pub struct TraceSource<'a> {
