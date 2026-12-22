@@ -149,8 +149,9 @@ pub fn cache_hits() -> usize {
 struct Slots {
     free: Mutex<Vec<u32>>,
     ready: Condvar,
+    total: AtomicUsize,
 }
-static SLOTS: Slots = Slots { free: Mutex::new(Vec::new()), ready: Condvar::new() };
+static SLOTS: Slots = Slots { free: Mutex::new(Vec::new()), ready: Condvar::new(), total: AtomicUsize::new(0) };
 
 struct SlotGuard(u32);
 
@@ -166,10 +167,26 @@ impl SlotGuard {
     }
 }
 
+impl SlotGuard {
+    /// Two slots at once (one when there is only one), taken together so that two callers never hold one each and
+    /// wait for the other's.
+    fn take_two() -> Vec<Self> {
+        let total = SLOTS.total.load(Ordering::Relaxed).max(1);
+        let want = total.min(2);
+        let mut f = SLOTS.free.lock().unwrap();
+        loop {
+            if f.len() >= want {
+                return (0..want).map(|_| SlotGuard(f.pop().unwrap())).collect();
+            }
+            f = SLOTS.ready.wait(f).unwrap();
+        }
+    }
+}
+
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         SLOTS.free.lock().unwrap().push(self.0);
-        SLOTS.ready.notify_one();
+        SLOTS.ready.notify_all();
     }
 }
 
@@ -214,6 +231,7 @@ fn init() {
         let n = std::env::var("P3GPU_SLOTS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4);
         let n = n.clamp(1, unsafe { p3g_max_slots() });
         *SLOTS.free.lock().unwrap() = (0..n).rev().collect();
+        SLOTS.total.store(n as usize, Ordering::Relaxed);
     });
 }
 
@@ -402,97 +420,175 @@ fn leaves_take(host: &[u32], rows: usize) -> Option<*mut u32> {
 
 /// The LDE of a matrix too big for the card, a column slice at a time: each slice is gathered on the host, extended
 /// on the card, absorbed into per-row BLAKE2s states there (the leaves of the tree that commits it), and copied
-/// back into place. Slices are as wide as half the free device memory allows (P3GPU_LDE_SLICE_COLS forces a
+/// back into place. Slices are as wide as a third of the free device memory allows (P3GPU_LDE_SLICE_COLS forces a
 /// width), a multiple of 16 columns so that every slice but the last is whole BLAKE2s blocks.
+///
+/// Three threads overlap: one gathers the next slice, one drives the card, one scatters the slice before. Two slots
+/// take turns, so the card fills one slot's page-locked buffer while the other's is scattered. The card absorbs the
+/// slices in column order, as the leaves need.
 fn lde_sliced(req: &LdeRequest<'_>, h: usize, forced: Option<usize>) -> Option<Vec<u32>> {
     let w = req.width;
     let big = h << req.added_bits;
     let n = big * w;
     let t0 = std::time::Instant::now();
-    let g = SlotGuard::take();
+    let gs = SlotGuard::take_two();
     add(&T_WAIT, t0);
     let t0 = std::time::Instant::now();
-    let st = unsafe { p3g_alloc(g.0, (big * TD) as u64) };
+    let st = unsafe { p3g_alloc(gs[0].0, (big * TD) as u64) };
     if st.is_null() {
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let mut cw = match forced {
-        Some(c) => c.max(16) / 16 * 16,
-        None => {
-            let free = unsafe { p3g_mem_free() } as usize / 2;
-            (free / ((h + big) * 4)).max(16) / 16 * 16
-        }
-    };
     let mut out = Vec::<u32>::with_capacity(n);
     // Every word is written by the slices below.
     unsafe { out.set_len(n) };
-    let mut slice_in = Vec::<u32>::with_capacity(h * cw.min(w));
-    let mut c0 = 0usize;
-    while c0 < w {
-        let c = cw.min(w - c0);
-        unsafe { slice_in.set_len(h * c) };
-        {
-            let src = req.values;
-            let dst = SendPtr(slice_in.as_mut_ptr());
-            par_rows(h, |r0, rs| {
-                for r in r0..r0 + rs {
-                    let d = unsafe { std::slice::from_raw_parts_mut(dst.get().add(r * c), c) };
-                    d.copy_from_slice(&src[r * w + c0..r * w + c0 + c]);
-                }
-            });
+    huge_pages(&mut out);
+    let mut cw = match forced {
+        Some(c) => c.max(16) / 16 * 16,
+        None => {
+            let free = unsafe { p3g_mem_free() } as usize / 3;
+            (free / ((h + big) * 4)).max(16) / 16 * 16
         }
-        let mut buf: *const u32 = std::ptr::null();
-        let mut dev: *mut u32 = std::ptr::null_mut();
-        let rc = unsafe {
-            p3g_lde(
-                g.0, slice_in.as_ptr(), h as u64, c as u64, req.added_bits as u32, req.shift, req.g_small,
-                req.g_big, word(F::ONE), &mut buf, 1, &mut dev,
-            )
-        };
-        if rc != 0 || buf.is_null() || dev.is_null() {
-            if !dev.is_null() {
-                unsafe { p3g_free(g.0, dev) };
+    };
+    let slots: Vec<u32> = gs.iter().map(|g| g.0).collect();
+    loop {
+        match slices(req, h, cw, &slots, st, &mut out) {
+            Ok(()) => break,
+            Err(true) if cw > 16 => cw = (cw / 2).max(16) / 16 * 16,
+            Err(_) => {
+                unsafe { p3g_free(slots[0], st) };
+                FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                return None;
             }
-            if cw > 16 {
-                cw = (cw / 2).max(16) / 16 * 16;
-                continue;
-            }
-            unsafe { p3g_free(g.0, st) };
-            FALLBACKS.fetch_add(1, Ordering::Relaxed);
-            return None;
         }
-        let rc = unsafe { p3g_absorb(g.0, dev, big as u64, c as u64, c0 as u64, w as u64, st) };
-        unsafe { p3g_free(g.0, dev) };
-        if rc != 0 {
-            unsafe { p3g_free(g.0, st) };
-            FALLBACKS.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        {
-            let src = unsafe { std::slice::from_raw_parts(buf, big * c) };
-            let dst = SendPtr(out.as_mut_ptr());
-            par_rows(big, |r0, rs| {
-                for r in r0..r0 + rs {
-                    let d = unsafe { std::slice::from_raw_parts_mut(dst.get().add(r * w + c0), c) };
-                    d.copy_from_slice(&src[r * c..r * c + c]);
-                }
-            });
-        }
-        c0 += c;
     }
     {
         let mut l = LEAVES.lock().unwrap();
         while l.len() >= 4 {
             let old = l.remove(0);
-            unsafe { p3g_free(g.0, old.dev as *mut u32) };
+            unsafe { p3g_free(slots[0], old.dev as *mut u32) };
         }
         l.push(Leaves { host: out.as_ptr() as usize, words: n, sample: sample(&out), dev: st as usize, rows: big });
     }
+    drop(gs);
     add(&T_LDE, t0);
     LDE_CALLS.fetch_add(1, Ordering::SeqCst);
     SLICED.fetch_add(1, Ordering::SeqCst);
     Some(out)
+}
+
+/// Ask for transparent huge pages on a big fresh buffer: 512 times fewer first-touch faults as it is filled.
+fn huge_pages(v: &mut [u32]) {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_HUGEPAGE: i32 = 14;
+        let a = v.as_mut_ptr() as usize;
+        let start = a.next_multiple_of(4096);
+        let end = (a + v.len() * 4) & !4095;
+        if end > start {
+            unsafe { madvise(start as *mut core::ffi::c_void, end - start, MADV_HUGEPAGE) };
+        }
+    }
+}
+
+/// One pass of lde_sliced at slice width cw. Err(true): the card ran out of memory (try narrower slices).
+fn slices(req: &LdeRequest<'_>, h: usize, cw: usize, slots: &[u32], st: *mut u32, out: &mut [u32]) -> Result<(), bool> {
+    use std::sync::mpsc::{channel, sync_channel};
+    let w = req.width;
+    let big = h << req.added_bits;
+    let ranges: Vec<(usize, usize)> = (0..w).step_by(cw).map(|c0| (c0, cw.min(w - c0))).collect();
+    let nslot = slots.len();
+    let st = SendPtr(st);
+    let dst = SendPtr(out.as_mut_ptr());
+    std::thread::scope(|sc| {
+        // gathered slices to the card, and their buffers back
+        let (to_card, from_gather) = sync_channel::<(usize, Vec<u32>)>(1);
+        let (give_back, empty) = channel::<Vec<u32>>();
+        // a slot's page-locked output to scatter, and the slot back
+        let (to_scatter, from_card) = sync_channel::<Option<(usize, usize)>>(nslot);
+        let (scattered, slot_free) = channel::<()>();
+        for _ in 0..2 {
+            give_back.send(Vec::with_capacity(h * cw.min(w))).unwrap();
+        }
+        let src = req.values;
+        let ranges_g = &ranges;
+        sc.spawn(move || {
+            for (i, &(c0, c)) in ranges_g.iter().enumerate() {
+                let Ok(mut b) = empty.recv() else { return };
+                unsafe { b.set_len(h * c) };
+                let d = SendPtr(b.as_mut_ptr());
+                par_rows(h, |r0, rs| {
+                    for r in r0..r0 + rs {
+                        let o = unsafe { std::slice::from_raw_parts_mut(d.get().add(r * c), c) };
+                        o.copy_from_slice(&src[r * w + c0..r * w + c0 + c]);
+                    }
+                });
+                if to_card.send((i, b)).is_err() {
+                    return;
+                }
+            }
+        });
+        let ranges_s = &ranges;
+        sc.spawn(move || {
+            while let Ok(Some((i, buf))) = from_card.recv() {
+                let (c0, c) = ranges_s[i];
+                let s = SendPtr(buf as *mut u32);
+                par_rows(big, |r0, rs| {
+                    for r in r0..r0 + rs {
+                        let from = unsafe { std::slice::from_raw_parts(s.get().add(r * c), c) };
+                        let o = unsafe { std::slice::from_raw_parts_mut(dst.get().add(r * w + c0), c) };
+                        o.copy_from_slice(from);
+                    }
+                });
+                // the card side may be gone already (its last slice handed over): scatter what is left anyway
+                let _ = scattered.send(());
+            }
+        });
+        // the card
+        let mut busy = 0usize;
+        let mut result = Ok(());
+        for _ in 0..ranges.len() {
+            let Ok((i, b)) = from_gather.recv() else { result = Err(false); break };
+            let (c0, c) = ranges[i];
+            let slot = slots[i % nslot];
+            if busy == nslot {
+                // the slot's page-locked buffer is scattered before the card writes it again
+                let _ = slot_free.recv();
+                busy -= 1;
+            }
+            let mut buf: *const u32 = std::ptr::null();
+            let mut dev: *mut u32 = std::ptr::null_mut();
+            let rc = unsafe {
+                p3g_lde(
+                    slot, b.as_ptr(), h as u64, c as u64, req.added_bits as u32, req.shift, req.g_small, req.g_big,
+                    word(F::ONE), &mut buf, 1, &mut dev,
+                )
+            };
+            let _ = give_back.send(b);
+            if rc != 0 || buf.is_null() || dev.is_null() {
+                if !dev.is_null() {
+                    unsafe { p3g_free(slot, dev) };
+                }
+                result = Err(true);
+                break;
+            }
+            let rc = unsafe { p3g_absorb(slot, dev, big as u64, c as u64, c0 as u64, w as u64, st.get()) };
+            unsafe { p3g_free(slot, dev) };
+            if rc != 0 {
+                result = Err(true);
+                break;
+            }
+            let _ = to_scatter.send(Some((i, buf as usize)));
+            busy += 1;
+        }
+        let _ = to_scatter.send(None);
+        drop(from_gather);
+        drop(give_back);
+        result
+    })
 }
 
 #[derive(Clone, Copy)]
