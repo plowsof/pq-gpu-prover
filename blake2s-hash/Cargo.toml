@@ -3,7 +3,7 @@ name = "pq-blake2s-hash"
 version = "0.1.0"
 edition = "2021"
 description = "BLAKE2s-256 as the byte hasher of the proofs, eight messages at a time with AVX2"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [dependencies]
 blake2s_simd = "1.0"

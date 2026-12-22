@@ -3,7 +3,7 @@ name = "pq-gpu-prover"
 version = "0.1.0"
 edition = "2021"
 description = "KoalaBear coset LDEs, BLAKE2s Merkle trees, the quotient and the openings on a GPU, through hooks in vendor/ copies of Plonky3's crates; without the cuda feature the same code runs on the CPU, to test it"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 
 [features]

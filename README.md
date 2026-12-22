@@ -4,7 +4,7 @@ Open-source GPU proving for Plonky3 STARKs over KoalaBear with BLAKE2s commitmen
 [FCMP-PQ](https://github.com/plowsof/monero-pq-regtest/blob/master/FCMP-PQ.md), the post-quantum Monero proof of
 concept, whose block proofs check every transaction proof inside one STARK.
 
-No Poseidon anywhere, and no closed libraries: every kernel is here, under MIT or Apache-2.0.
+No Poseidon anywhere, and no closed libraries: every kernel is here, under the MIT licence.
 
 ## What runs on the GPU
 
