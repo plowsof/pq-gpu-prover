@@ -226,6 +226,25 @@ pub fn hook() -> Option<QuotientHook> {
     }
 }
 
+/// Says whether the device keeps a trace (its words, width, height) as something smaller and reads none of it from
+/// host memory again, given the address of the zeros the prover would copy it into: if so, those zeros are
+/// committed as its stand-in, and no copy is made.
+pub type TraceStandIn = fn(&[u32], usize, usize, usize) -> bool;
+
+static STAND_IN: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_trace_stand_in(f: Option<TraceStandIn>) {
+    STAND_IN.store(f.map_or(0, |f| f as usize), Ordering::SeqCst);
+}
+
+pub fn trace_stand_in() -> Option<TraceStandIn> {
+    match STAND_IN.load(Ordering::SeqCst) {
+        0 => None,
+        // Only ever stored from a TraceStandIn.
+        p => Some(unsafe { core::mem::transmute::<usize, TraceStandIn>(p) }),
+    }
+}
+
 /// Field elements as their 32-bit words (KoalaBear and BabyBear are one u32 in Montgomery form).
 pub fn words<F: Field>(v: &[F]) -> Option<&[u32]> {
     (core::mem::size_of::<F>() == 4 && core::mem::align_of::<F>() == 4)

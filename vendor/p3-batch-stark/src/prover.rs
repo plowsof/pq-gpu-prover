@@ -260,7 +260,18 @@ where
             .iter()
             .zip(ext_trace_domains.iter().cloned())
             .map(|(inst, dom)| {
-                let values: Vec<Val<SC>> = inst.trace.values.par_iter().copied().collect();
+                // (zeros cost nothing until written: a trace the device keeps in another form is not copied)
+                let mut values = Val::<SC>::zero_vec(inst.trace.values.len());
+                let stood_in = match (crate::gpu_hook::trace_stand_in(), crate::gpu_hook::words(&inst.trace.values)) {
+                    (Some(f), Some(w)) => f(w, inst.trace.width, inst.trace.height(), values.as_ptr() as usize),
+                    _ => false,
+                };
+                if !stood_in {
+                    values
+                        .par_chunks_mut(1 << 16)
+                        .zip(inst.trace.values.par_chunks(1 << 16))
+                        .for_each(|(d, s)| d.copy_from_slice(s));
+                }
                 (dom, RowMajorMatrix::new(values, inst.trace.width))
             })
             .collect::<Vec<_>>()

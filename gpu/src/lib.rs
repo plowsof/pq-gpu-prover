@@ -1398,6 +1398,35 @@ pub fn enable_rebuild(min_rows: usize) {
         REBUILD_COLS.store(c, Ordering::SeqCst);
     }
     REBUILD_MIN_ROWS.store(min_rows, Ordering::SeqCst);
+    p3_batch_stark::gpu_hook::set_trace_stand_in((min_rows != usize::MAX).then_some(stand_in as _));
+}
+
+/// BLAKE2s tables committed as stand-ins (stand_in): the address of the zeros given in their place, and their inputs.
+static STOOD_IN: Mutex<Vec<(usize, (Vec<u32>, usize))>> = Mutex::new(Vec::new());
+
+/// The prover's trace stand-in (p3_batch_stark::gpu_hook::set_trace_stand_in): a BLAKE2s table that will be rebuilt
+/// is not copied for its commit, as only its inputs are read; they are taken now, under the address of the zeros
+/// committed in its place. P3GPU_COPY_TRACES set: copied as before.
+fn stand_in(values: &[u32], width: usize, height: usize, addr: usize) -> bool {
+    if width != BLAKE2S_TABLE_WIDTH
+        || height < REBUILD_MIN_ROWS.load(Ordering::Relaxed)
+        || CPU_ONLY.load(Ordering::Relaxed)
+        || !device_allowed()
+        || std::env::var_os("P3GPU_COPY_TRACES").is_some()
+    {
+        return false;
+    }
+    let Some(found) = b2_inputs(values, height) else {
+        return false;
+    };
+    STOOD_IN.lock().unwrap().push((addr, found));
+    true
+}
+
+fn take_stood_in(addr: usize) -> Option<(Vec<u32>, usize)> {
+    let mut s = STOOD_IN.lock().unwrap();
+    let i = s.iter().position(|e| e.0 == addr)?;
+    Some(s.swap_remove(i).1)
 }
 
 /// Commits made with a rebuilt table, the passes that rebuilt it, and their seconds.
@@ -1526,6 +1555,22 @@ fn b2_inputs(values: &[u32], height: usize) -> Option<(Vec<u32>, usize)> {
 }
 
 fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p3_merkle_tree::device::DeviceCommitted> {
+    let stood_in = {
+        let s = STOOD_IN.lock().unwrap();
+        req.jobs.iter().any(|j| s.iter().any(|e| e.0 == j.values.as_ptr() as usize))
+    };
+    let done = dev_commit_inner(req);
+    // (the CPU would commit the zeros given in the table's place)
+    assert!(
+        done.is_some() || !stood_in,
+        "pq-gpu-prover: a BLAKE2s table given as a stand-in was not committed on the card (P3GPU_COPY_TRACES=1 copies it)"
+    );
+    done
+}
+
+fn dev_commit_inner(
+    req: &p3_merkle_tree::device::DeviceCommitRequest<'_>,
+) -> Option<p3_merkle_tree::device::DeviceCommitted> {
     let t = req.types;
     if t.field != type_name::<F>()
         || t.digest_word != type_name::<u8>()
@@ -1550,10 +1595,17 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
         .enumerate()
         .map(|(i, j)| {
             (j.width == BLAKE2S_TABLE_WIDTH && j.height >= min_rows && req.layers[0].matrices == [i])
-                .then(|| b2_inputs(j.values, j.height))
+                .then(|| take_stood_in(j.values.as_ptr() as usize).or_else(|| b2_inputs(j.values, j.height)))
                 .flatten()
         })
         .collect();
+    // a table given as a stand-in can only be rebuilt
+    if {
+        let st = STOOD_IN.lock().unwrap();
+        req.jobs.iter().zip(&rebuild).any(|(j, rb)| rb.is_none() && st.iter().any(|e| e.0 == j.values.as_ptr() as usize))
+    } {
+        return None;
+    }
     // Device memory for each matrix, in order, while there is room; with set_host_backed, a matrix alone in its
     // layer that does not fit keeps its LDE in host memory, made in column slices (with its row digests) before a
     // slot is taken here, as lde_sliced takes two.
