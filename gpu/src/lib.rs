@@ -1571,15 +1571,23 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
             bytes += b;
             continue;
         }
+        if !host_ok {
+            return decline(bytes, &host);
+        }
+        // A matrix that shares its tree layer cannot be given as row digests alone: it stays on the device past
+        // the limit (a soft one: the passes size themselves to the memory left).
         let alone = req.layers.iter().any(|l| l.matrices == [i]);
-        if !host_ok || !alone || j.width == 0 {
-            if host_ok && std::env::var_os("P3GPU_STATS").is_some() {
+        if !alone || j.width == 0 {
+            if std::env::var_os("P3GPU_STATS").is_some() {
                 eprintln!(
-                    "device commit declined: no room for its 2^{} x {} matrix, which shares its tree layer",
+                    "device commit: its 2^{} x {} matrix shares its tree layer, so it stays on the device past the limit",
                     (j.height << j.added_bits).trailing_zeros(), j.width
                 );
             }
-            return decline(bytes, &host);
+            RESIDENT.fetch_add(b, Ordering::SeqCst);
+            RESIDENT_PEAK.fetch_max(RESIDENT.load(Ordering::Relaxed), Ordering::Relaxed);
+            bytes += b;
+            continue;
         }
         let lreq = LdeRequest {
             field: j.field,
