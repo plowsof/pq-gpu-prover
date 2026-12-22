@@ -70,6 +70,9 @@ extern "C" {
         slot: u32, m: *const u32, width: u64, n: u64, g: u32, omega: u32, z: *const u32, frob: *const u32, w: u32,
         one: u32, out: *mut u32,
     ) -> i32;
+    fn p3g_blake2s_table(
+        slot: u32, inputs: *const u32, n_ops: u64, height: u64, added_bits: u32, one: u32, r2: u32, out: *mut u32,
+    ) -> i32;
     fn p3g_reduce(
         slot: u32, h: u64, g: u32, omega: u32, points: *const u32, n_points: u64, alpha_pows: *const u32,
         n_alpha: u64, terms: *const Term, n_terms: u64, frob: *const u32, w: u32, one: u32, out: *mut *const u32,
@@ -993,4 +996,94 @@ pub fn set_cpu_only(on: bool) {
 
 fn device_allowed() -> bool {
     !CPU_ONLY.load(Ordering::Relaxed) && !NO_DEVICE.with(|c| c.get())
+}
+
+/// Width of the block circuit's BLAKE2s table (p3-circuit-prover's Blake2sCompressAir): 1952 round-row columns
+/// and 16 bus columns.
+pub const BLAKE2S_TABLE_WIDTH: usize = 1968;
+/// Rows one compression takes in that table.
+pub const BLAKE2S_TABLE_ROWS: usize = 10;
+
+fn mont_r2() -> u32 {
+    ((1u128 << 64) % 0x7f00_0001u128) as u32
+}
+
+/// The block circuit's BLAKE2s table for these compressions (28 input words each: block, chaining value, t0, t1,
+/// f0, f1) at `height` rows, made on the device and copied back: what Blake2sCompressAir::trace_to_matrix gives.
+pub fn blake2s_table(inputs: &[[u32; 28]], height: usize) -> Option<Vec<F>> {
+    init();
+    let g = SlotGuard::take();
+    let mut out = vec![F::ZERO; height * BLAKE2S_TABLE_WIDTH];
+    let rc = unsafe {
+        p3g_blake2s_table(
+            g.0, inputs.as_flattened().as_ptr(), inputs.len() as u64, height as u64, 0, word(F::ONE), mont_r2(),
+            out.as_mut_ptr().cast::<u32>(),
+        )
+    };
+    (rc == 0).then_some(out)
+}
+
+/// The Merkle root a prover commits to for the block circuit's BLAKE2s table of these compressions at `height`
+/// rows (TwoAdicFriPcs::commit with the BLAKE2s MMCS at this blowup), with the table built on the device: only
+/// the 112-byte inputs cross PCIe, then the extension and the tree run there.
+pub fn blake2s_table_commit(inputs: &[[u32; 28]], height: usize, log_blowup: usize) -> Option<[u8; 32]> {
+    init();
+    assert!(height.is_power_of_two());
+    let g = SlotGuard::take();
+    let one = word(F::ONE);
+    let w = BLAKE2S_TABLE_WIDTH;
+    let rc = unsafe {
+        p3g_blake2s_table(
+            g.0, inputs.as_flattened().as_ptr(), inputs.len() as u64, height as u64, log_blowup as u32, one,
+            mont_r2(), std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        eprintln!("pq-gpu-prover: building the BLAKE2s table on the device failed");
+        return None;
+    }
+    let log_h = height.trailing_zeros() as usize;
+    let mut dev: *mut u32 = std::ptr::null_mut();
+    let rc = unsafe {
+        p3g_lde(
+            g.0, std::ptr::null(), height as u64, w as u64, log_blowup as u32, word(<F as p3_field::Field>::GENERATOR),
+            word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h)),
+            word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h + log_blowup)), one,
+            std::ptr::null_mut(), 1, &mut dev,
+        )
+    };
+    if rc != 0 || dev.is_null() {
+        eprintln!("pq-gpu-prover: the extension of the BLAKE2s table on the device failed");
+        return None;
+    }
+    let big = (height << log_blowup) as u64;
+    let n_layers = big.trailing_zeros() + 1;
+    let parts = [PartRef { ptr: dev, width: w as u64 }];
+    let first: Vec<u32> = (0..n_layers).map(|l| if l == 0 { 0 } else { 1 }).collect();
+    let count: Vec<u32> = (0..n_layers).map(|l| u32::from(l == 0)).collect();
+    let computed: Vec<u64> = (0..n_layers).map(|l| big >> l).collect();
+    let inj: Vec<u64> = (0..n_layers).map(|l| if l == 0 { big } else { 0 }).collect();
+    let mut buf: *const u32 = std::ptr::null();
+    let mut dev_layers = vec![std::ptr::null_mut::<u32>(); n_layers as usize];
+    let rc = unsafe {
+        p3g_tree(
+            g.0, parts.as_ptr(), first.as_ptr(), count.as_ptr(), computed.as_ptr(), computed.as_ptr(), inj.as_ptr(),
+            n_layers, &mut buf, 1, 1, dev_layers.as_mut_ptr(),
+        )
+    };
+    let root = (rc == 0 && !buf.is_null()).then(|| {
+        let words = unsafe { std::slice::from_raw_parts(buf, TD) };
+        let mut r = [0u8; 32];
+        for (k, wd) in words.iter().enumerate() {
+            r[4 * k..4 * k + 4].copy_from_slice(&wd.to_le_bytes());
+        }
+        r
+    });
+    for d in dev_layers {
+        if !d.is_null() {
+            unsafe { p3g_free(g.0, d) };
+        }
+    }
+    unsafe { p3g_free(g.0, dev) };
+    root
 }

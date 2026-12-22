@@ -24,23 +24,45 @@ chunks spread over several GPUs.
 
 ## Benchmarks
 
-The metric is `gpu/examples/throughput`: one table's coset low-degree extension and BLAKE2s Merkle commitment
-through the PCS commit a prover makes, about 80% of a block proof's work, as billions of extended cells per second.
-It takes seconds instead of a block proof's minutes, and every run checks that the GPU's Merkle root equals
-Plonky3's. `bench/try.sh` runs it on a GPU box and appends a row to `bench/throughput.tsv`; every attempt is
-logged there, kept or not.
+Two metrics, both seconds instead of a block proof's minutes, both checked against Plonky3 on every run:
 
-Reference shape: 2^20 rows by 1968 columns (the block circuit's BLAKE2s table) at blowup 2, 4.13 billion cells.
-RTX 4090 against the same box's CPU, an AMD EPYC 7B13 on 30 threads (Plonky3 on every core):
+- `gpu/examples/throughput` (`bench/try.sh`, log `bench/throughput.tsv`): one table's coset low-degree extension
+  and BLAKE2s Merkle commitment through the PCS commit a prover makes, about 80% of a block proof's work. The table
+  starts in host memory, as Plonky3 hands it over.
+- `gpu/examples/table` (`bench/try-table.sh`, log `bench/table.tsv`): the block circuit's BLAKE2s table from its
+  compression inputs to the Merkle root. The CPU builds the table (`Blake2sCompressAir::trace_to_matrix`) and
+  commits as the prover does; the GPU gets only the 112-byte inputs of each compression, builds the table itself
+  and extends and commits it in one buffer. Each run first checks that the GPU's table equals the prover's, cell
+  for cell.
 
-| attempt | GPU | CPU | GPU / CPU |
-|---|---|---|---|
-| starting point: the Poseidon2-era kernels with BLAKE2s trees | 0.344 | 0.440 | 0.8 |
-| measured through the PCS commit, extensions kept on the card | 1.999 | 0.767 | 2.6 |
-| trace copied in through two pinned buffers | 2.408 | 0.764 | 3.2 |
-| trace freed on another thread after the commit | 4.744 | 0.770 | 6.2 |
+Both count billions of extended cells per second at the reference shape: 2^20 rows by 1968 columns (the block
+circuit's BLAKE2s table) at blowup 2, 4.13 billion cells. RTX 4090 against the same box's CPU, an AMD EPYC 7B13 on
+30 threads (Plonky3 on every core). Every attempt is logged, kept or not.
 
-For scale, an AMD EPYC 9684X (Zen 4, 32 cores) does the same table at 0.84 billion cells/s on the copied path.
+| attempt | metric | GPU | CPU | GPU / CPU |
+|---|---|---|---|---|
+| starting point: the Poseidon2-era kernels with BLAKE2s trees | commit | 0.344 | 0.440 | 0.8 |
+| measured through the PCS commit, extensions kept on the card | commit | 1.999 | 0.767 | 2.6 |
+| trace copied in through two pinned buffers | commit | 2.408 | 0.764 | 3.2 |
+| trace freed on another thread after the commit | commit | 4.744 | 0.770 | 6.2 |
+| NTT: 10 stages per pass in shared memory (2 passes, was 5) | commit | 5.343 | 0.823 | 6.5 |
+| NTT: shifts for index math, twist folded into the forward NTT | commit | 6.044 | 0.777 | 7.8 |
+| table built on the card from its inputs, extended in place | from inputs | 13.772 | 0.719 | 19.2 |
+
+With the table in host memory, copying it over PCIe (8.25 GB, about 0.42 s) caps the GPU near 12 billion cells/s;
+built on the card, only 12 MB of inputs cross. For scale, an AMD EPYC 9684X (Zen 4, 32 cores) commits the same
+table at 0.84 billion cells/s.
+
+<!-- chart: made by bench/chart.sh -->
+```mermaid
+xychart-beta
+    title "Billion extended cells per second, attempt by attempt (bars: GPU, line: CPU)"
+    x-axis "attempt" [1,2,3,4,5,6,7,8]
+    y-axis "billion cells/s" 0 --> 16
+    bar [0.344,0.332,1.999,2.408,4.744,5.343,6.044,13.772]
+    line [0.440,0.448,0.767,0.764,0.770,0.823,0.777,0.719]
+```
+<!-- end chart -->
 
 ### Against other GPU libraries
 

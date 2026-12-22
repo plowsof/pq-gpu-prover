@@ -11,6 +11,7 @@
 #include <string.h>
 #include <mutex>
 #include <chrono>
+#include <cstdio>
 #include <thread>
 
 static double now_s() {
@@ -76,6 +77,8 @@ struct Slot {
     cudaEvent_t staged[2];  // each buffer's last copy, done when this fires
 #endif
     int err;
+    u32* dev_in;   // set by p3g_blake2s_table: the next p3g_lde reads (and frees) this device input
+    u32* dev_big;  // with dev_in: the LDE's buffer, dev_in being its last block (the LDE is then made in place)
     u32* pin;
     size_t pin_words;
     double t[9];  // seconds: LDE copy in, kernels, copy out; tree copy in, kernels, copy out; quotient the same
@@ -535,8 +538,104 @@ static const u32* powers(Slot* c, u64 n, u32 base, u32 one) {
 // DIF butterfly stages with half-sizes m_start, m_start/2, .., 1 of an NTT of size n (natural order in,
 // bit-reversed out after all log n stages). tw[j] = omega_n^j for j < n/2 at least. With m_start = n/2 this is the
 // whole NTT; with less, the same last stages run on each block of 2 m_start rows on its own.
+#ifdef __CUDACC__
+// Up to NTT_LOG consecutive DIF stages in one pass, in shared memory: half-sizes m_top, m_top/2, .., s with
+// s = m_top / 2^(k-1). Those stages join only rows that differ in bits log s .. log m_top, so each group of 2^k
+// rows (at stride s) is done on its own, NTT_TILE columns at a time. Each NTT then reads and writes its data
+// ceil(log n / NTT_LOG) times instead of once per three stages.
+#define NTT_LOG 10
+#define NTT_TILE 8
+// With tw_src set, the first pass also does the twist (TwistK below) as it loads: row r of the output, in block
+// j = r >> log_h at i = r mod h, is src row bitrev(i) times shift^i g_big^(bitrev(j) i) / h.
+struct TwistSrc {
+    const u32* x;
+    const u32* sp;
+    const u32* gp;
+    unsigned log_h, added;
+    u32 inv_h;
+};
+__global__ void dif_pass_kernel(u32* x, const u32* tw, unsigned log_n, u64 w, unsigned log_top, unsigned k,
+                                unsigned col_groups, TwistSrc src, u64 g0) {
+    extern __shared__ u32 t[];
+    unsigned log_s = log_top - (k - 1);
+    u32 rows = 1u << k;
+    u32 gl = blockIdx.x / col_groups;
+    u64 c0 = (u64)(blockIdx.x - gl * col_groups) * NTT_TILE;
+    u64 g = g0 + gl;
+    u32 cols = w - c0 < NTT_TILE ? (u32)(w - c0) : NTT_TILE;
+    u64 lo = g & ((1u << log_s) - 1);
+    u64 base = ((u64)(g >> log_s) << (log_top + 1)) + lo;
+    for (u32 e = threadIdx.x; e < rows * NTT_TILE; e += blockDim.x) {
+        u32 l = e / NTT_TILE, cc = e % NTT_TILE;
+        if (cc >= cols) continue;
+        u64 r = base + ((u64)l << log_s);
+        if (src.x) {
+            u64 h = 1ull << src.log_h, N = 1ull << log_n;
+            u64 j = r >> src.log_h, i = r & (h - 1);
+            u64 ex = (bitrev(j, src.added) * i) & (N - 1);
+            u32 f = mmul(mmul(src.sp[i], src.gp[ex]), src.inv_h);
+            t[e] = mmul(src.x[bitrev(i, src.log_h) * w + c0 + cc], f);
+        } else {
+            t[e] = x[r * w + c0 + cc];
+        }
+    }
+    __syncthreads();
+    for (unsigned llm = k; llm-- > 0;) {
+        u32 lm = 1u << llm;
+        unsigned log_stride = log_n - 1 - llm - log_s;
+        for (u32 e = threadIdx.x; e < (rows / 2) * NTT_TILE; e += blockDim.x) {
+            u32 b = e / NTT_TILE, cc = e % NTT_TILE;
+            u32 kl = b & (lm - 1), i0 = ((b >> llm) << (llm + 1)) + kl, i1 = i0 + lm;
+            u32 f = tw[(((u64)kl << log_s) + lo) << log_stride];
+            u32 a = t[i0 * NTT_TILE + cc], bb = t[i1 * NTT_TILE + cc];
+            t[i0 * NTT_TILE + cc] = madd(a, bb);
+            t[i1 * NTT_TILE + cc] = mmul(msub(a, bb), f);
+        }
+        __syncthreads();
+    }
+    for (u32 e = threadIdx.x; e < rows * NTT_TILE; e += blockDim.x) {
+        u32 l = e / NTT_TILE, cc = e % NTT_TILE;
+        if (cc < cols) x[(base + ((u64)l << log_s)) * w + c0 + cc] = t[e];
+    }
+}
+#endif
+
+#ifdef __CUDACC__
+static unsigned ilog2(u64 x) { unsigned r = 0; while ((1ull << r) < x) r++; return r; }
+// The passes of ntt_dif_from; with srcp (a TwistSrc) the first pass loads through the twist.
+static void ntt_dif_from_src(Slot* c, u32* d, u64 n, u64 w, const u32* dtw, u64 m_start, const void* srcp,
+                             u64 block = ~0ull) {
+    unsigned stages = ilog2(m_start) + 1, log_n = ilog2(n);
+    unsigned passes = (stages + NTT_LOG - 1) / NTT_LOG;
+    unsigned log_top = stages - 1;
+    unsigned col_groups = (unsigned)((w + NTT_TILE - 1) / NTT_TILE);
+    TwistSrc src = srcp ? *(const TwistSrc*)srcp : TwistSrc{0, 0, 0, 0, 0, 0};
+    while (stages > 0 && !c->err) {
+        unsigned k = (stages + passes - 1) / passes;
+        // With block set, only the groups of rows block * 2 m_start .. (block + 1) * 2 m_start (all stages here stay
+        // inside such a block).
+        u64 groups = block == ~0ull ? n >> k : (2 * m_start) >> k;
+        u64 g0 = block == ~0ull ? 0 : block * groups;
+        u64 blocks = groups * col_groups;
+        unsigned threads = k >= 8 ? 256 : (1u << k) * NTT_TILE / 2;
+        dif_pass_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * NTT_TILE, c->s>>>(d, dtw, log_n, w, log_top,
+                                                                                             k, col_groups, src, g0);
+        if (cudaGetLastError() != cudaSuccess) c->err = 1;
+        src.x = 0;
+        log_top -= k;
+        stages -= k;
+        passes--;
+    }
+}
+#endif
 static void ntt_dif_from(Slot* c, u32* d, u64 n, u64 w, const u32* dtw, u64 m_start) {
     if (c->err || m_start == 0) return;
+#ifdef __CUDACC__
+    if (!getenv("P3GPU_OLD_NTT")) {
+        ntt_dif_from_src(c, d, n, w, dtw, m_start, 0);
+        return;
+    }
+#endif
     unsigned log_b = 0;  // log of the block size 2 m_start
     while ((1ull << log_b) < 2 * m_start) log_b++;
     unsigned k = log_b < TAIL_LOG ? log_b : TAIL_LOG;
@@ -582,6 +681,25 @@ struct TwistK {
     }
 };
 
+// The twist of TwistK done in place on the last block of the output, which holds the coefficients: rows i and
+// bitrev(i) swap and take their factors.
+struct TwistInPlaceK {
+    u32* x;  // the block: h rows, coefficients in, twisted out
+    const u32* sp;
+    const u32* gp;
+    u64 w, h, N, j;
+    unsigned log_h, added;
+    u32 inv_h;
+    DEV u32 factor(u64 i) const { return mmul(mmul(sp[i], gp[(bitrev(j, added) * i) & (N - 1)]), inv_h); }
+    DEV void operator()(u64 t) const {
+        u64 c = t % w, i = t / w, b = bitrev(i, log_h);
+        if (b < i) return;
+        u32 xi = x[i * w + c], xb = x[b * w + c];
+        x[i * w + c] = mmul(xb, factor(i));
+        if (b != i) x[b * w + c] = mmul(xi, factor(b));
+    }
+};
+
 // Coset LDE of h rows by w columns (evaluations on the subgroup of size h) onto shift * K, |K| = h << added.
 // Output: (h << added) rows in bit-reversed order, as Plonky3's Radix2DitParallel stores them.
 // The result is left in the slot's page-locked buffer; *out points to it until the slot's next call.
@@ -597,12 +715,25 @@ int p3g_lde(u32 si, const u32* in, u64 h, u64 w, unsigned added_bits, u32 shift,
     u64 big = h << added_bits;
 
     double t0 = now_s();
-    u32* d = (u32*)dalloc(c, h * w * 4);
-    h2d(c, d, in, h * w * 4);
+    u32* d;
+    u32* inplace = 0;  // the LDE's buffer when the input is already its last block
+    if (c->dev_in) {
+        d = c->dev_in;
+        inplace = c->dev_big;
+        c->dev_in = 0;
+        c->dev_big = 0;
+    } else {
+        d = (u32*)dalloc(c, h * w * 4);
+        h2d(c, d, in, h * w * 4);
+    }
     double t1 = now_s();
     c->t[0] += t1 - t0;
     // inverse NTT: twiddles of g_small^-1 = g_small^(h-1)
+    static const int prof = getenv("P3GPU_PROFILE") != 0;
+    double pa = 0, pb = 0, pc = 0;
+    if (prof) { dsync(c); pa = now_s(); }
     if (!c->err) ntt_dif(c, d, h, w, mpow(g_small, h - 1, one), one);
+    if (prof) { dsync(c); pb = now_s(); }
 
     // h in Montgomery form, by doubling one (h is a power of two), then 1/h = h^(p-2).
     u32 hm = one;
@@ -610,14 +741,40 @@ int p3g_lde(u32 si, const u32* in, u64 h, u64 w, unsigned added_bits, u32 shift,
     u32 inv_h = mpow(hm, (u64)P - 2, one);
     const u32* sp = c->err ? 0 : powers(c, h, shift, one);
     const u32* gp = c->err ? 0 : powers(c, big, g_big, one);
-    u32* dbig = (u32*)dalloc(c, big * w * 4);
-    if (!c->err) {
+    u32* dbig = inplace ? inplace : (u32*)dalloc(c, big * w * 4);
+    bool fused = false;
+#ifdef __CUDACC__
+    if (inplace && !c->err) {
+        // blocks 0 .. B-2 from the coefficients in block B-1, then block B-1 in place
+        u64 nb = 1ull << added_bits;
+        TwistSrc ts = {d, sp, gp, log_h, added_bits, inv_h};
+        for (u64 j = 0; j + 1 < nb && !c->err; j++) ntt_dif_from_src(c, dbig, big, w, gp, h / 2, &ts, j);
+        TwistInPlaceK tk = {d, sp, gp, w, h, big, nb - 1, log_h, added_bits, inv_h};
+        if (!c->err) launch(c, tk, h * w);
+        if (!c->err) ntt_dif_from_src(c, dbig, big, w, gp, h / 2, 0, nb - 1);
+        d = 0;
+        fused = true;
+    }
+#endif
+#ifdef __CUDACC__
+    if (!fused && !getenv("P3GPU_OLD_NTT") && h >= 2) {
+        // the twist done by the forward NTT's first pass as it loads
+        TwistSrc ts = {d, sp, gp, log_h, added_bits, inv_h};
+        if (!c->err) ntt_dif_from_src(c, dbig, big, w, gp, h / 2, &ts);
+        fused = true;
+    }
+#endif
+    if (!fused && !c->err) {
         TwistK tk = {d, dbig, sp, gp, w, h, big, log_h, added_bits, inv_h};
         launch(c, tk, big * w);
     }
+    if (prof) { dsync(c); pc = now_s(); }
     dfree(c, d);
-    if (!c->err) ntt_dif_from(c, dbig, big, w, gp, h / 2);
+    if (!fused && !c->err) ntt_dif_from(c, dbig, big, w, gp, h / 2);
     dsync(c);
+    if (prof)
+        fprintf(stderr, "p3gpu lde 2^%u x %llu: inverse NTT %.3f s, twist %.3f s, forward NTT %.3f s\n", log_h,
+                (unsigned long long)w, pb - pa, pc - pb, now_s() - pc);
     double t2 = now_s();
     c->t[1] += t2 - t1;
     if (out_buf) {
@@ -1133,3 +1290,194 @@ void p3g_times(double* out) {
 }
 
 }  // extern "C"
+// ---- the block circuit's BLAKE2s table, built on the device ----
+//
+// p3-circuit-prover's Blake2sCompressAir::trace_to_matrix: per compression (28 input words: block, chaining value,
+// t0, t1, f0, f1) B2_ROWS rows of p3-blake2s-circuit-air's Blake2sRoundRowCols (one round a row), then 16 bus
+// columns; rows past the compressions are zero. A warp makes one row: lane 0 runs the compression up to the row's
+// round into a word image of the row in shared memory, then the lanes write its columns, each a bit or a 16-bit
+// half of one image word (cmap), so the writes are coalesced.
+#define B2_ROWS 10
+#define B2_STATE 272
+#define B2_MAIN 1952
+#define B2_WIDTH (B2_MAIN + 16)
+#define B2_IMG 164
+enum { IMG_IN = 0, IMG_ROUND = 16, IMG_M = 80, IMG_MV = 96, IMG_H = 112, IMG_SCR = 120, IMG_OUT = 128, IMG_INP = 136 };
+// B2_SIGMA and B2_IV: the tables above (constant memory on a GPU).
+#define SIGMA_AT(r, i) B2_SIGMA[r][i]
+#define IV_AT(i) B2_IV[i]
+// Half a quarter round on state words (a, b, c, d) = st[ia], st[ib], st[ic], st[id]; st is [row][col] flattened.
+FN void b2_half(u32* st, int ia, int ib, int ic, int id, u32 m, bool second) {
+    unsigned r1 = second ? 8 : 16, r2 = second ? 7 : 12;
+    u32 a = st[ia] + st[ib] + m;
+    u32 d = rotr32(st[id] ^ a, r1);
+    u32 c = st[ic] + d;
+    u32 b = rotr32(st[ib] ^ c, r2);
+    st[ia] = a; st[ib] = b; st[ic] = c; st[id] = d;
+}
+// One round; with save set, the state after each of its four steps goes to save[0..64].
+FN void b2_round(u32* st, const u32* mv, u32* save) {
+    for (int i = 0; i < 4; i++) b2_half(st, i, 4 + i, 8 + i, 12 + i, mv[2 * i], false);
+    if (save) for (int k = 0; k < 16; k++) save[k] = st[k];
+    for (int i = 0; i < 4; i++) b2_half(st, i, 4 + i, 8 + i, 12 + i, mv[2 * i + 1], true);
+    if (save) for (int k = 0; k < 16; k++) save[16 + k] = st[k];
+    for (int i = 0; i < 4; i++)
+        b2_half(st, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4, mv[8 + 2 * i], false);
+    if (save) for (int k = 0; k < 16; k++) save[32 + k] = st[k];
+    for (int i = 0; i < 4; i++)
+        b2_half(st, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4, mv[9 + 2 * i], true);
+    if (save) for (int k = 0; k < 16; k++) save[48 + k] = st[k];
+}
+// The word image of row p of the compression with input inp[28].
+FN void b2_image(const u32* inp, unsigned p, u32* W) {
+    u32 st[16];
+    for (int i = 0; i < 8; i++) st[i] = inp[16 + i];
+    for (int i = 0; i < 4; i++) { st[8 + i] = IV_AT(i); st[12 + i] = IV_AT(4 + i) ^ inp[24 + i]; }
+    u32 mv[16];
+    for (unsigned r = 0; r < p; r++) {
+        for (int i = 0; i < 16; i++) mv[i] = inp[SIGMA_AT(r, i)];
+        b2_round(st, mv, 0);
+    }
+    for (int k = 0; k < 16; k++) W[IMG_IN + k] = st[k];
+    for (int i = 0; i < 16; i++) mv[i] = inp[SIGMA_AT(p, i)];
+    b2_round(st, mv, W + IMG_ROUND);
+    for (int i = 0; i < 16; i++) { W[IMG_M + i] = inp[i]; W[IMG_MV + i] = mv[i]; }
+    for (int i = 0; i < 8; i++) W[IMG_H + i] = inp[16 + i];
+    u32 scr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (p == 0) {
+        for (int w = 0; w < 4; w++) { scr[w] = inp[24 + w]; scr[4 + w] = inp[w]; }
+    } else if (p == 1) {
+        for (int k = 0; k < 8; k++) scr[k] = inp[4 + k];
+    } else if (p == 2) {
+        for (int k = 0; k < 4; k++) scr[k] = inp[12 + k];
+    }
+    if (p == B2_ROWS - 1)
+        for (int i = 0; i < 4; i++) { scr[i] = st[8 + i]; scr[4 + i] = st[i] ^ st[8 + i]; }
+    for (int k = 0; k < 8; k++) W[IMG_SCR + k] = scr[k];
+    for (int w = 0; w < 8; w++) {
+        u32 x = w < 4 ? scr[4 + w] : st[4 + (w - 4)] ^ st[12 + (w - 4)];
+        W[IMG_OUT + w] = inp[16 + w] ^ x;
+    }
+    for (int i = 0; i < 28; i++) W[IMG_INP + i] = inp[i];
+}
+// Column codes: image word << 6 | kind, kind 0..31 a bit, 32 the low half, 33 the high half, 34 zero.
+static unsigned short g_cmap[B2_ROWS][B2_WIDTH];
+static void b2_cmap_build(void) {
+    for (unsigned p = 0; p < B2_ROWS; p++) {
+        unsigned short* m = g_cmap[p];
+        unsigned c = 0;
+        auto limbs = [&](unsigned word) { m[c++] = (unsigned short)(word << 6 | 32); m[c++] = (unsigned short)(word << 6 | 33); };
+        auto bits = [&](unsigned word) { for (unsigned b = 0; b < 32; b++) m[c++] = (unsigned short)(word << 6 | b); };
+        auto state = [&](unsigned base) {
+            for (int i = 0; i < 4; i++) limbs(base + i);
+            for (int i = 0; i < 4; i++) bits(base + 4 + i);
+            for (int i = 0; i < 4; i++) limbs(base + 8 + i);
+            for (int i = 0; i < 4; i++) bits(base + 12 + i);
+        };
+        state(IMG_IN);
+        for (int k = 0; k < 4; k++) state(IMG_ROUND + 16 * k);
+        for (int i = 0; i < 16; i++) limbs(IMG_M + i);
+        for (int i = 0; i < 16; i++) limbs(IMG_MV + i);
+        for (int i = 0; i < 8; i++) bits(IMG_H + i);
+        for (int i = 0; i < 8; i++) bits(IMG_SCR + i);
+        for (int i = 0; i < 8; i++) limbs(IMG_OUT + i);
+        for (unsigned s2 = 0; s2 < 16; s2++) {
+            int in = -1, out = -1;
+            if (p == B2_ROWS - 1) out = (int)s2;
+            else if (p == 0) in = s2 < 8 ? 48 + s2 : s2 - 8;
+            else if (p == 1) in = 8 + s2;
+            else if (p == 2) in = s2 < 8 ? 24 + s2 : 32 + s2 - 8;
+            else if (p == 3 && s2 < 8) in = 40 + s2;
+            if (in >= 0) m[c++] = (unsigned short)((IMG_INP + in / 2) << 6 | (32 + in % 2));
+            else if (out >= 0) m[c++] = (unsigned short)((IMG_OUT + out / 2) << 6 | (32 + out % 2));
+            else m[c++] = 34;
+        }
+    }
+}
+FN u32 b2_cell(unsigned short code, const u32* W, u32 one, u32 r2) {
+    unsigned kind = code & 63;
+    u32 v = W[code >> 6];
+    if (kind < 32) return (v >> kind) & 1 ? one : 0;
+    if (kind == 32) return mmul(v & 0xffff, r2);
+    if (kind == 33) return mmul(v >> 16, r2);
+    return 0;
+}
+#ifdef __CUDACC__
+__global__ void b2_trace_kernel(const u32* in, u64 rows, u32* out, const unsigned short* cmap, u32 one, u32 r2) {
+    __shared__ u32 img[8][B2_IMG];
+    unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    u64 r = (u64)blockIdx.x * 8 + warp;
+    if (r >= rows) return;
+    u64 op = r / B2_ROWS;
+    unsigned p = (unsigned)(r - op * B2_ROWS);
+    if (lane == 0) b2_image(in + op * 28, p, img[warp]);
+    __syncwarp();
+    const unsigned short* m = cmap + p * B2_WIDTH;
+    u32* o = out + r * B2_WIDTH;
+    for (unsigned c = lane; c < B2_WIDTH; c += 32) o[c] = b2_cell(m[c], img[warp], one, r2);
+}
+#endif
+
+extern "C" {
+// The BLAKE2s table of n_ops compressions (28 words each, host memory) at height rows, made on the device and
+// left there for the next p3g_lde of this slot (with blowup 2^added_bits; on a GPU it is made in the LDE's buffer). With out set, copied to out (height * B2_WIDTH words) instead, to
+// check it. Non-zero on failure.
+int p3g_blake2s_table(u32 si, const u32* inputs, u64 n_ops, u64 height, unsigned added_bits, u32 one, u32 r2,
+                      u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    static std::once_flag once;
+    std::call_once(once, b2_cmap_build);
+    u64 rows = n_ops * B2_ROWS;
+    if (rows > height) return 1;
+    u32* base = 0;
+    u32* d;
+#ifdef __CUDACC__
+    if (!out) {
+        // made in the last block of the LDE's buffer, which p3g_lde then fills in place
+        base = (u32*)dalloc(c, (height << added_bits) * B2_WIDTH * 4);
+        d = base ? base + ((height << added_bits) - height) * B2_WIDTH : 0;
+    } else
+#endif
+        d = (u32*)dalloc(c, height * B2_WIDTH * 4);
+#ifdef __CUDACC__
+    static unsigned short* dmap = 0;
+    static std::mutex mu;
+    {
+        std::lock_guard<std::mutex> g(mu);
+        if (!dmap) {
+            if (cudaMalloc(&dmap, sizeof(g_cmap)) != cudaSuccess) { cudaGetLastError(); dmap = 0; c->err = 1; }
+            else cudaMemcpy(dmap, g_cmap, sizeof(g_cmap), cudaMemcpyHostToDevice);
+        }
+    }
+    u32* din = (u32*)dalloc(c, n_ops * 28 * 4);
+    h2d_direct(c, din, inputs, n_ops * 28 * 4);
+    if (!c->err && height > rows) dzero(c, d + rows * B2_WIDTH, (height - rows) * B2_WIDTH * 4);
+    if (!c->err && rows) {
+        b2_trace_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, c->s>>>(din, rows, d, dmap, one, r2);
+        if (cudaGetLastError() != cudaSuccess) c->err = 1;
+    }
+    dfree(c, din);
+#else
+    if (d) {
+        memset(d, 0, height * B2_WIDTH * 4);
+        u32 img[B2_IMG];
+        for (u64 r = 0; r < rows; r++) {
+            u64 op = r / B2_ROWS;
+            unsigned p = (unsigned)(r % B2_ROWS);
+            b2_image(inputs + op * 28, p, img);
+            for (unsigned col = 0; col < B2_WIDTH; col++) d[r * B2_WIDTH + col] = b2_cell(g_cmap[p][col], img, one, r2);
+        }
+    }
+#endif
+    if (out && !c->err) d2h(c, out, d, height * B2_WIDTH * 4);
+    dsync(c);
+    if (c->err || out) {
+        dfree(c, base ? base : d);
+        return c->err;
+    }
+    c->dev_in = d;
+    c->dev_big = base;
+    return 0;
+}
+}

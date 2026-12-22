@@ -1,0 +1,3 @@
+date_utc	commit	attempt	kept	gpu	cpu	log_rows	width	blowup	cpu_gcells_s	gpu_gcells_s	roots_equal	note
+2026-12-22T03:21:32Z	091700f+dirty	table built on the card from the 112-byte compression inputs	yes	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.758		no	from inputs
+2026-12-22T03:24:12Z	091700f+dirty	table built on the card from the 112-byte inputs, extended in place in one buffer	yes	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.719	13.772	yes	from inputs

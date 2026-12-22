@@ -27,6 +27,9 @@ pq-blake2s-hash = { path = "../blake2s-hash" }
 rand = { version = "0.10.1", features = ["std_rng"] }
 # Plonky3 on every core, as provers run it, so the CPU side of examples/throughput is a fair baseline
 p3-maybe-rayon = { version = "0.9.0-rc.2", features = ["parallel"] }
+# the block circuit's BLAKE2s table as the prover builds it (Blake2sCompressAir::trace_to_matrix), to check ours
+p3-circuit = { git = "https://github.com/plowsof/Plonky3-recursion", rev = "29b7bafca542db8c3b7dc4e142eed6a4e6511dea" }
+p3-circuit-prover = { git = "https://github.com/plowsof/Plonky3-recursion", rev = "29b7bafca542db8c3b7dc4e142eed6a4e6511dea" }
 
 [build-dependencies]
 cc = "1"

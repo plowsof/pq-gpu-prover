@@ -4,3 +4,5 @@ date_utc	commit	attempt	kept	gpu	cpu	log_rows	width	blowup	cpu_gcells_s	gpu_gcel
 2026-12-22T02:50:15Z	0c11f04+dirty	measure through the PCS commit; extensions kept on the card	yes	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.767	1.999	yes	copied-back path 0.777
 2026-12-22T02:53:55Z	0c11f04+dirty	copy the trace in through two pinned 64 MB buffers, 8 copy threads	yes	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.764	2.408	yes	copied-back path 0.753
 2026-12-22T03:01:55Z	0c11f04+dirty	free the 8 GB trace on a background thread after a device commit (release hook)	yes	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.770	4.744	yes	copied-back path 0.759
+2026-12-22T03:07:56Z	091700f+dirty	NTT: 10 stages per pass in shared memory (2 passes per NTT, was 5)	yes	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.823	5.343	yes	copied-back path 0.771
+2026-12-22T03:15:00Z	091700f+dirty	NTT: shifts for index math, twist folded into the forward NTT's first pass	yes	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.777	6.044	yes	copied-back path 0.776
