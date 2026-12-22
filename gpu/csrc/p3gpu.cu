@@ -939,7 +939,7 @@ static const u32* powers(Slot* c, u64 n, u32 base, u32 one) {
 #define NTT_LOG 10
 #endif
 #ifndef NTT_TILE
-#define NTT_TILE 8
+#define NTT_TILE 16
 #endif
 #ifndef NTT_REGS
 #define NTT_REGS 1
@@ -1473,6 +1473,8 @@ struct QuotientK {
     // non-zero: thread t does row bitrev(t, log_rows), so that it reads row t of each bit-reversed source (reads of
     // neighbouring threads are neighbours); the selectors are given, and out is left, in that order too
     unsigned tbr;
+    // non-zero: main is column by column in natural order, column x row r at x * wrap + r
+    unsigned mcol;
     DEV u64 src(u64 r) const { return brev ? bitrev(r, log_rows) : r; }
     DEV void operator()(u64 t) const { quotient_row<Q_BASE_REGS, Q_EXT_REGS>(*this, t); }
 };
@@ -1491,7 +1493,9 @@ template <int NB, int NE> DEV void quotient_row(const QuotientK& k, u64 t) {
         const u32* in = k.code + 4 * i;
         u32 o = in[0], d = in[1], x = in[2], y = in[3];
         switch (o) {
-        case B_MAIN: b[d] = k.main[(y ? rn : rc) * k.mw + x]; break;
+        case B_MAIN:
+            b[d] = k.mcol ? k.main[(u64)x * k.wrap + (y ? (r + k.next) % k.wrap : r)] : k.main[(y ? rn : rc) * k.mw + x];
+            break;
         case B_PREP: b[d] = k.prep[(y ? rn : rc) * k.pw + x]; break;
         case B_CONST: b[d] = k.bconst[x]; break;
         case B_FIRST: b[d] = sel[0][t]; break;
@@ -1543,87 +1547,6 @@ template <int NB, int NE> struct QuotientRun {
     DEV void operator()(u64 t) const { quotient_row<NB, NE>(k, t); }
 };
 
-#ifdef __CUDACC__
-// The same row with its registers in shared memory, word i of thread l at i * QSH_BLOCK + l: arrays indexed at run
-// time live in local memory, which at full occupancy is far more than the L1 cache holds.
-#define QSH_BLOCK 64
-template <int NB, int NE> __global__ void __launch_bounds__(QSH_BLOCK) quotient_sh_kernel(QuotientK k, u64 n) {
-    extern __shared__ u32 qsh[];
-    u64 t = (u64)blockIdx.x * QSH_BLOCK + threadIdx.x;
-    if (t >= n) return;
-    u32* B = qsh + threadIdx.x;
-    u32* E = qsh + NB * QSH_BLOCK + threadIdx.x;
-#define QB(i) B[(unsigned)(i) * QSH_BLOCK]
-#define QE(i, j) E[((unsigned)(i) * QD + (j)) * QSH_BLOCK]
-    u32 acc[QD];
-    for (int j = 0; j < QD; j++) acc[j] = 0;
-    u64 r = k.tbr ? bitrev(t, k.log_rows) : t;
-    u64 rn = k.src((r + k.next) % k.wrap);
-    u64 rc = k.src(r);
-    for (u64 i = 0; i < k.n_ins; i++) {
-        const u32* in = k.code + 4 * i;
-        u32 o = in[0], d = in[1], x = in[2], y = in[3];
-        u32 a[QD], b[QD], c[QD];
-        switch (o) {
-        case B_MAIN: QB(d) = k.main[(y ? rn : rc) * k.mw + x]; break;
-        case B_PREP: QB(d) = k.prep[(y ? rn : rc) * k.pw + x]; break;
-        case B_CONST: QB(d) = k.bconst[x]; break;
-        case B_FIRST: QB(d) = k.sel[0][t]; break;
-        case B_LAST: QB(d) = k.sel[1][t]; break;
-        case B_TRANS: QB(d) = k.sel[2][t]; break;
-        case B_ADD: QB(d) = madd(QB(x), QB(y)); break;
-        case B_SUB: QB(d) = msub(QB(x), QB(y)); break;
-        case B_MUL: QB(d) = mmul(QB(x), QB(y)); break;
-        case B_NEG: QB(d) = msub(0, QB(x)); break;
-        case E_PERM: {
-            u64 row = k.src((y ? r + k.next : r) % k.permh) * k.permw + (u64)x * QD;
-            for (int j = 0; j < QD; j++) QE(d, j) = k.perm[row + j];
-            break;
-        }
-        case E_CONST: for (int j = 0; j < QD; j++) QE(d, j) = k.econst[(u64)x * QD + j]; break;
-        case E_FROM_B: {
-            u32 v = QB(x);
-            QE(d, 0) = v;
-            for (int j = 1; j < QD; j++) QE(d, j) = 0;
-            break;
-        }
-        case E_ADD: for (int j = 0; j < QD; j++) QE(d, j) = madd(QE(x, j), QE(y, j)); break;
-        case E_SUB: for (int j = 0; j < QD; j++) QE(d, j) = msub(QE(x, j), QE(y, j)); break;
-        case E_MUL:
-            for (int j = 0; j < QD; j++) { a[j] = QE(x, j); b[j] = QE(y, j); }
-            ext_mul(a, b, c, k.w);
-            for (int j = 0; j < QD; j++) QE(d, j) = c[j];
-            break;
-        case E_NEG: for (int j = 0; j < QD; j++) QE(d, j) = msub(0, QE(x, j)); break;
-        case B_ACC: {
-            u32 v = QB(x);
-            for (int j = 0; j < QD; j++) acc[j] = madd(acc[j], mmul(k.econst[(u64)y * QD + j], v));
-            break;
-        }
-        case E_ACC: {
-            for (int j = 0; j < QD; j++) a[j] = QE(x, j);
-            ext_mul(k.econst + (u64)y * QD, a, c, k.w);
-            for (int j = 0; j < QD; j++) acc[j] = madd(acc[j], c[j]);
-            break;
-        }
-        }
-    }
-#undef QB
-#undef QE
-    u32 inv = k.sel[3][t];
-    if (k.add_out) {
-        for (int j = 0; j < QD; j++) k.out[t * QD + j] = madd(k.out[t * QD + j], mmul(acc[j], inv));
-    } else {
-        for (int j = 0; j < QD; j++) k.out[t * QD + j] = mmul(acc[j], inv);
-    }
-}
-template <int NB, int NE> static void launch_quotient_sh(Slot* c, const QuotientK& k, u64 n) {
-    size_t sh = (size_t)(NB + NE * QD) * QSH_BLOCK * 4;
-    quotient_sh_kernel<NB, NE><<<(unsigned)((n + QSH_BLOCK - 1) / QSH_BLOCK), QSH_BLOCK, sh, c->s>>>(k, n);
-    if (cudaGetLastError() != cudaSuccess) c->err = 1;
-}
-#endif
-
 // The registers a program uses: one more than the highest index of each file.
 static void q_regs(const u32* code, u64 n_ins, unsigned* nb, unsigned* ne) {
     unsigned b = 0, e = 0;
@@ -1654,18 +1577,6 @@ static void q_regs(const u32* code, u64 n_ins, unsigned* nb, unsigned* ne) {
 static void launch_quotient(Slot* c, const QuotientK& k, u64 n, const u32* code) {
     unsigned nb, ne;
     q_regs(code, k.n_ins, &nb, &ne);
-#ifdef __CUDACC__
-    // P3GPU_QUOTIENT_SHARED=1: registers in shared memory
-    static const bool shared = getenv("P3GPU_QUOTIENT_SHARED") && atoi(getenv("P3GPU_QUOTIENT_SHARED")) != 0;
-    if (shared && nb <= 24 && ne <= 12) {
-        launch_quotient_sh<24, 12>(c, k, n);
-        return;
-    }
-    if (shared && nb <= 32 && ne <= 16) {
-        launch_quotient_sh<32, 16>(c, k, n);
-        return;
-    }
-#endif
     if (nb <= 32 && ne <= 16) {
         QuotientRun<32, 16> q = {k};
         launch(c, q, n);
@@ -3052,6 +2963,31 @@ int p3g_b2_download(u32 si, const B2Src* s, unsigned slice_cols, u32* out) {
 // extended, the program runs over every row of the quotient domain and adds its share into the quotient, and the
 // columns are dropped. The constants, the selectors (host) and prep and perm (device, bit-reversed LDEs as in
 // p3g_quotient_dev, or null) are shared by every group. rows extension values into out (host).
+#ifdef __CUDACC__
+__global__ void colnat_kernel(const u32* src, u32* dst, u64 rows, unsigned log, unsigned w) {
+    __shared__ u32 tile[32][33];
+    u64 r0 = (u64)blockIdx.x * 32;
+    unsigned c0 = blockIdx.y * 32, tx = threadIdx.x, ty = threadIdx.y;
+    for (unsigned j = ty; j < 32; j += 8)
+        if (r0 + j < rows && c0 + tx < w) tile[j][tx] = src[bitrev(r0 + j, log) * w + c0 + tx];
+    __syncthreads();
+    for (unsigned j = ty; j < 32; j += 8)
+        if (c0 + j < w && r0 + tx < rows) dst[(u64)(c0 + j) * rows + r0 + tx] = tile[tx][j];
+}
+#endif
+// dst[k * rows + r] = src[bitrev(r, log) * w + k]: a bit-reversed matrix of w columns as columns in natural order.
+static void colnat(Slot* c, const u32* src, u32* dst, u64 rows, unsigned log, unsigned w) {
+    if (c->err) return;
+#ifdef __CUDACC__
+    dim3 grid((unsigned)((rows + 31) / 32), (w + 31) / 32), block(32, 8);
+    colnat_kernel<<<grid, block, 0, c->s>>>(src, dst, rows, log, w);
+    if (cudaGetLastError() != cudaSuccess) c->err = 1;
+#else
+    for (u64 r = 0; r < rows; r++)
+        for (unsigned k = 0; k < w; k++) dst[(u64)k * rows + r] = src[bitrev(r, log) * w + k];
+#endif
+}
+
 int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, const u64* gcol_off, const u32* code,
                     const u64* code_off, const u32* bconst, u64 n_bconst, const u32* econst, u64 n_econst, u64 rows,
                     u64 next, const u32* prep, u64 pw, const u32* perm, u64 permw, const u32* const* sel, u32 w,
@@ -3071,8 +3007,11 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
         if (up[i].bytes) h2d(c, up[i].d, up[i].h, up[i].bytes);
     }
     unsigned log_rows = b2_log2(rows);
-    // the selectors in bit-reversed order, for threads that take rows in that order
-    for (int i = 3; i < 7 && !c->err; i++) {
+    // Each group's columns are laid out one after another in natural order, so that neighbouring threads (rows) read
+    // neighbouring words. With P3GPU_QUOTIENT_ROWMAJOR set they stay as the LDE leaves them, and threads take rows
+    // in bit-reversed order instead, with the selectors and the result in that order too.
+    static const bool rowmajor = getenv("P3GPU_QUOTIENT_ROWMAJOR") != 0;
+    for (int i = 3; i < 7 && !c->err && rowmajor; i++) {
         u32* t = (u32*)dalloc(c, rows * 4);
         BitrevRowsK pk = {(const u32*)up[i].d, t, log_rows, 1};
         if (!c->err) launch(c, pk, rows);
@@ -3087,12 +3026,8 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
 #else
     unsigned short* map = hmap;
 #endif
-    double t_lde = 0;
+    double t_lde = 0, t_lay = 0;
     u64 cols = 0;
-    // The quotient domain's rows, bit-reversed, are the first rows of the bit-reversed LDE: an LDE of just that
-    // many rows (same coset) gives them for less work and memory.
-    unsigned qadd = s->added_bits;
-    if (rows >= s->h && b2_log2(rows) - b2_log2(s->h) <= s->added_bits) qadd = b2_log2(rows) - b2_log2(s->h);
     for (u32 g = 0; g < n_groups && !c->err && hmap; g++) {
         u64 k0 = gcol_off[g], gw = gcol_off[g + 1] - k0;
         u32* m = 0;
@@ -3104,30 +3039,40 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
             h2d_direct(c, map, hmap, B2_ROWS * B2_WIDTH * sizeof(unsigned short));
 #endif
             double t1 = now_s();
-            m = b2_slice_lde(c, s, qadd, 0, (unsigned)gw, map);
+            m = b2_slice_lde(c, s, s->added_bits, 0, (unsigned)gw, map);
             dsync(c);
             t_lde += now_s() - t1;
             if (!m) break;
             cols += gw;
+            if (!rowmajor) {
+                t1 = now_s();
+                u32* mt = (u32*)dalloc(c, rows * gw * 4);
+                if (mt) colnat(c, m, mt, rows, log_rows, (unsigned)gw);
+                dsync(c);
+                dfree(c, m);
+                m = mt;
+                t_lay += now_s() - t1;
+                if (!m) break;
+            }
         }
         QuotientK k = {(const u32*)up[0].d + code_off[g] * 4, code_off[g + 1] - code_off[g], (const u32*)up[1].d,
                        (const u32*)up[2].d, rows, next, m, gw, prep, pw, perm, permw, rows,
                        {(const u32*)up[3].d, (const u32*)up[4].d, (const u32*)up[5].d, (const u32*)up[6].d}, w, dout,
-                       1, log_rows, rows, 1, 1};
+                       1, log_rows, rows, 1, rowmajor ? 1u : 0u, rowmajor ? 0u : 1u};
         if (!c->err) launch_quotient(c, k, rows, code + code_off[g] * 4);
         dsync(c);
         dfree(c, m);
     }
     if (!hmap) c->err = 1;
     // back to the quotient domain's order
-    u32* dnat = (u32*)dalloc(c, rows * QD * 4);
+    u32* dnat = rowmajor ? (u32*)dalloc(c, rows * QD * 4) : dout;
     BitrevRowsK uk = {dout, dnat, log_rows, QD};
-    if (!c->err) launch(c, uk, rows * QD);
+    if (!c->err && rowmajor) launch(c, uk, rows * QD);
     if (!c->err) d2h(c, out, dnat, rows * QD * 4);
     dsync(c);
     for (int i = 0; i < 7; i++) dfree(c, up[i].d);
     dfree(c, dout);
-    dfree(c, dnat);
+    if (rowmajor) dfree(c, dnat);
 #ifdef __CUDACC__
     dfree(c, map);
 #endif
@@ -3141,8 +3086,9 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
             g_b2_passes++;
         }
         if (getenv("P3GPU_PROFILE") || getenv("P3GPU_STATS"))
-            fprintf(stderr, "rebuilt BLAKE2s table 2^%u x %u, quotient by %u groups (%llu columns rebuilt): %.3f s, of "
-                    "which rebuilding %.3f s\n", b2_log2(s->h), B2_WIDTH, n_groups, (unsigned long long)cols, t, t_lde);
+            fprintf(stderr, "rebuilt BLAKE2s table 2^%u x %u, quotient over 2^%u rows by %u groups (%llu columns rebuilt): "
+                    "%.3f s, of which rebuilding %.3f s, laying out %.3f s\n", b2_log2(s->h), B2_WIDTH, log_rows, n_groups,
+                    (unsigned long long)cols, t, t_lde, t_lay);
     }
     return c->err;
 }
