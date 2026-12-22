@@ -88,6 +88,10 @@ extern "C" {
         slot: u32, inputs: *const u32, n_ops: u64, h: u64, added_bits: u32, shift: u32, g_small: u32, g_big: u32,
         one: u32, r2: u32, slice_cols: u32, dev_out: *mut *mut u32,
     ) -> i32;
+    fn p3g_b2_rebuild_leaves(
+        slot: u32, inputs: *const u32, n_ops: u64, h: u64, added_bits: u32, shift: u32, g_small: u32, g_big: u32,
+        one: u32, r2: u32, slice_cols: u32,
+    ) -> i32;
     fn p3g_reduce(
         slot: u32, h: u64, g: u32, omega: u32, points: *const u32, n_points: u64, alpha_pows: *const u32,
         n_alpha: u64, terms: *const Term, n_terms: u64, frob: *const u32, w: u32, one: u32, out: *mut *const u32,
@@ -1749,6 +1753,62 @@ pub fn blake2s_table_commit(inputs: &[[u32; 28]], height: usize, log_blowup: usi
     unsafe { p3g_free(g.0, dev) };
     if prof {
         eprintln!("p3gpu table commit: {:.3} s in all", t_start.elapsed().as_secs_f64());
+    }
+    root
+}
+
+/// The same root as [`blake2s_table_commit`], for tables of any height the card can hold the leaves of: the
+/// extension is rebuilt from the inputs in column slices of `slice_cols` (a multiple of 16) and never kept whole,
+/// on the card or in host memory (docs/rebuild-on-card.md).
+pub fn blake2s_table_rebuild_commit(
+    inputs: &[[u32; 28]], height: usize, log_blowup: usize, slice_cols: u32,
+) -> Option<[u8; 32]> {
+    init();
+    assert!(height.is_power_of_two());
+    let g = SlotGuard::take();
+    let one = word(F::ONE);
+    let log_h = height.trailing_zeros() as usize;
+    let shift = word(<F as p3_field::Field>::GENERATOR);
+    let g_small = word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h));
+    let g_big = word(<F as p3_field::TwoAdicField>::two_adic_generator(log_h + log_blowup));
+    let rc = unsafe {
+        p3g_b2_rebuild_leaves(
+            g.0, inputs.as_flattened().as_ptr(), inputs.len() as u64, height as u64, log_blowup as u32, shift, g_small,
+            g_big, one, mont_r2(), slice_cols,
+        )
+    };
+    if rc != 0 {
+        eprintln!("pq-gpu-prover: rebuilding the BLAKE2s table's leaves on the device failed");
+        return None;
+    }
+    // The tree over the leaves just made (layer 0 is taken as given, so no matrix is read).
+    let big = (height << log_blowup) as u64;
+    let n_layers = big.trailing_zeros() + 1;
+    let parts = [PartRef { ptr: std::ptr::null(), width: BLAKE2S_TABLE_WIDTH as u64 }];
+    let first: Vec<u32> = (0..n_layers).map(|l| if l == 0 { 0 } else { 1 }).collect();
+    let count: Vec<u32> = (0..n_layers).map(|l| u32::from(l == 0)).collect();
+    let computed: Vec<u64> = (0..n_layers).map(|l| big >> l).collect();
+    let inj: Vec<u64> = (0..n_layers).map(|l| if l == 0 { big } else { 0 }).collect();
+    let mut buf: *const u32 = std::ptr::null();
+    let mut dev_layers = vec![std::ptr::null_mut::<u32>(); n_layers as usize];
+    let rc = unsafe {
+        p3g_tree(
+            g.0, parts.as_ptr(), first.as_ptr(), count.as_ptr(), computed.as_ptr(), computed.as_ptr(), inj.as_ptr(),
+            n_layers, &mut buf, 1, 1, dev_layers.as_mut_ptr(),
+        )
+    };
+    let root = (rc == 0 && !buf.is_null()).then(|| {
+        let words = unsafe { std::slice::from_raw_parts(buf, TD) };
+        let mut r = [0u8; 32];
+        for (k, wd) in words.iter().enumerate() {
+            r[4 * k..4 * k + 4].copy_from_slice(&wd.to_le_bytes());
+        }
+        r
+    });
+    for d in dev_layers {
+        if !d.is_null() {
+            unsafe { p3g_free(g.0, d) };
+        }
     }
     root
 }

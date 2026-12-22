@@ -2513,4 +2513,90 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
     return 1;  // the CPU build uses p3g_blake2s_table and p3g_lde
 #endif
 }
+
+// The leaf digests of the BLAKE2s table's LDE without the LDE ever being whole anywhere: column slices of
+// slice_cols columns (a multiple of 16) are each built from the inputs on the card, extended, absorbed into every
+// row's BLAKE2s state, and dropped. The digests are left for the next p3g_tree of this slot, as p3g_give_leaves
+// does. The card holds the inputs, one slice with its extension, and 32 bytes for each row of the extension; the
+// host holds nothing. Non-zero on failure.
+int p3g_b2_rebuild_leaves(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_bits, u32 shift, u32 g_small,
+                          u32 g_big, u32 one, u32 r2, unsigned slice_cols) {
+    Slot* c = slot(si);
+    c->err = 0;
+#ifdef __CUDACC__
+    static std::once_flag once;
+    std::call_once(once, b2_cmap_build);
+    static unsigned short* dmap = 0;
+    static std::mutex mu;
+    {
+        std::lock_guard<std::mutex> g(mu);
+        if (!dmap) {
+            if (cudaMalloc(&dmap, sizeof(g_cmap)) != cudaSuccess) { cudaGetLastError(); return 1; }
+            cudaMemcpy(dmap, g_cmap, sizeof(g_cmap), cudaMemcpyHostToDevice);
+        }
+    }
+    static const int prof = getenv("P3GPU_PROFILE") != 0;
+    unsigned log_h = ilog2(h);
+    u64 rows = n_ops * B2_ROWS, big = h << added_bits;
+    if (rows > h || log_h < 1) return 1;
+    const unsigned W = B2_WIDTH;
+    slice_cols = slice_cols / 16 * 16;
+    if (slice_cols == 0 || slice_cols > W) slice_cols = W;
+    double t0 = now_s(), t_table = 0, t_lde = 0, t_absorb = 0;
+    u32* din = (u32*)dalloc(c, (n_ops ? n_ops : 1) * 28 * 4);
+    h2d_direct(c, din, inputs, n_ops * 28 * 4);
+    u32* st = (u32*)dalloc(c, big * TD * 4);
+    for (unsigned c0 = 0; c0 < W && !c->err; c0 += slice_cols) {
+        unsigned cw = W - c0 < slice_cols ? W - c0 : slice_cols;
+        if (prof) dsync(c);
+        double a = prof ? now_s() : 0;
+        u32* d = (u32*)dalloc(c, h * cw * 4);
+        if (!d) break;
+        if (h > rows) dzero(c, d + rows * cw, (h - rows) * cw * 4);
+        if (rows && !c->err) {
+            b2_trace_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, c->s>>>(din, rows, d, dmap, one, r2, c0, cw);
+            if (cudaGetLastError() != cudaSuccess) c->err = 1;
+        }
+        if (prof) dsync(c);
+        double b = prof ? now_s() : 0;
+        u32* dbig = lde_kernels(c, d, 0, h, cw, log_h, added_bits, shift, g_small, g_big, one);  // frees d
+        double e = prof ? now_s() : 0;
+        if (!c->err && dbig) {
+            if (cw % 4 == 0 && ((uintptr_t)dbig & 15) == 0) {
+                absorb_staged_kernel<<<(unsigned)((big + LEAF_ROWS - 1) / LEAF_ROWS), LEAF_ROWS, 0, c->s>>>(dbig, cw, big,
+                                                                                                           c0, W, st);
+                if (cudaGetLastError() != cudaSuccess) c->err = 1;
+            } else {
+                AbsorbK k = {dbig, cw, c0, W, st};
+                launch(c, k, big);
+            }
+        }
+        dfree(c, dbig);
+        if (prof) {
+            dsync(c);
+            double f = now_s();
+            t_table += b - a;
+            t_lde += e - b;
+            t_absorb += f - e;
+        }
+    }
+    dfree(c, din);
+    dsync(c);
+    if (prof)
+        fprintf(stderr, "p3gpu blake2s rebuild leaves 2^%u x %u, %u-column slices: table %.3f s, extension %.3f s, "
+                        "absorb %.3f s, %.3f s in all\n", log_h + added_bits, W, slice_cols, t_table, t_lde, t_absorb,
+                now_s() - t0);
+    if (c->err) {
+        dfree(c, st);
+        dsync(c);
+        return 1;
+    }
+    c->leaves = st;
+    return 0;
+#else
+    (void)inputs; (void)n_ops; (void)h; (void)added_bits; (void)shift; (void)g_small; (void)g_big; (void)one;
+    (void)r2; (void)slice_cols;
+    return 1;
+#endif
+}
 }
