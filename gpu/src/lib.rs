@@ -303,9 +303,11 @@ pub fn quotients_checked() -> usize {
     p3_batch_stark::gpu_hook::checked()
 }
 
-/// Seconds in the C code, summed over slots: LDE copy in, kernels, copy out; tree the same; quotient the same.
-pub fn c_times() -> [f64; 9] {
-    let mut t = [0f64; 9];
+/// Seconds in the C code, summed over slots: LDE copy in, kernels, copy out; tree the same; quotient the same; then
+/// for column copies: gathering, waiting for a free stage buffer, scattering, waiting for a piece to come back, and
+/// the LDE kernels as the device timed them.
+pub fn c_times() -> [f64; 16] {
+    let mut t = [0f64; 16];
     unsafe { p3g_times(t.as_mut_ptr()) };
     t
 }

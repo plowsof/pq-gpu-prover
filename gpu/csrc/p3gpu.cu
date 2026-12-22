@@ -115,7 +115,9 @@ struct Slot {
     u32* leaves;   // set by p3g_blake2s_lde: the leaf digests of its LDE, which the next p3g_tree takes as layer 0
     u32* pin;
     size_t pin_words;
-    double t[9];  // seconds: LDE copy in, kernels, copy out; tree copy in, kernels, copy out; quotient the same
+    double t[16];  // seconds: LDE copy in, kernels, copy out; tree copy in, kernels, copy out; quotient the same;
+                   // then column copies: gathering, waiting for a stage buffer to be free, scattering, waiting for a
+                   // piece to come back, and the LDE kernels as the device timed them
 };
 static Slot g_slot[MAX_SLOTS];
 
@@ -234,7 +236,9 @@ static void h2d_cols(Slot* c, u32* d, const u32* src, u64 rows, u64 pitch, u64 c
     int k = 0;
     for (u64 r0 = 0; r0 < rows && !c->err; r0 += per, k ^= 1) {
         u64 n = rows - r0 < per ? rows - r0 : per;
+        double w0 = now_s();
         if (cudaEventSynchronize(c->staged[k]) != cudaSuccess) { c->err = 1; break; }
+        double w1 = now_s();
         u32* st = (u32*)c->stage[k];
         if (cw == pitch)
             par_for(n, [=](u64 a, u64 b) { memcpy(st + a * cw, src + (r0 + a) * pitch, (b - a) * cw * 4); });
@@ -242,6 +246,8 @@ static void h2d_cols(Slot* c, u32* d, const u32* src, u64 rows, u64 pitch, u64 c
             par_for(n, [=](u64 a, u64 b) {
                 for (u64 r = a; r < b; r++) memcpy(st + r * cw, src + (r0 + r) * pitch + c0, cw * 4);
             });
+        c->t[10] += w1 - w0;
+        c->t[9] += now_s() - w1;
         if (cudaMemcpyAsync(d + r0 * cw, st, n * cw * 4, cudaMemcpyHostToDevice, c->s) != cudaSuccess) c->err = 1;
         cudaEventRecord(c->staged[k], c->s);
     }
@@ -271,7 +277,9 @@ static void d2h_cols(Slot* c, u32* dst, u64 pitch, u64 c0, const u32* d, u64 row
         // the other buffer was scattered in the step before
         if (i + 1 < pieces) issue(i + 1);
         int k = i & 1;
+        double w0 = now_s();
         if (cudaEventSynchronize(c->staged[k]) != cudaSuccess) { c->err = 1; break; }
+        double w1 = now_s();
         u64 r0 = i * per, n = rows - r0 < per ? rows - r0 : per;
         const u32* st = (const u32*)c->stage[k];
         if (cw == pitch)
@@ -280,6 +288,8 @@ static void d2h_cols(Slot* c, u32* dst, u64 pitch, u64 c0, const u32* d, u64 row
             par_for(n, [=](u64 a, u64 b) {
                 for (u64 r = a; r < b; r++) memcpy(dst + (r0 + r) * pitch + c0, st + r * cw, cw * 4);
             });
+        c->t[12] += w1 - w0;
+        c->t[11] += now_s() - w1;
     }
     dsync(c);
 }
@@ -1275,11 +1285,27 @@ int p3g_lde_cols(u32 si, const u32* in, u64 h, u64 in_pitch, u64 c0, u64 w, unsi
     h2d_cols(c, d, in, h, in_pitch, c0, w);
     double t1 = now_s();
     c->t[0] += t1 - t0;
+#ifdef __CUDACC__
+    cudaEvent_t ev[2];
+    int timed = cudaEventCreate(&ev[0]) == cudaSuccess && cudaEventCreate(&ev[1]) == cudaSuccess;
+    if (timed) cudaEventRecord(ev[0], c->s);
+#endif
     u32* dbig = lde_kernels(c, d, 0, h, w, log_h, added_bits, shift, g_small, g_big, one);
+#ifdef __CUDACC__
+    if (timed) cudaEventRecord(ev[1], c->s);
+#endif
     double t2 = now_s();
     c->t[1] += t2 - t1;
     if (out && !c->err) d2h_cols(c, out, out_pitch, c0, dbig, big, w);
     dsync(c);
+#ifdef __CUDACC__
+    if (timed) {
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, ev[0], ev[1]) == cudaSuccess) c->t[13] += ms / 1e3;
+        cudaEventDestroy(ev[0]);
+        cudaEventDestroy(ev[1]);
+    }
+#endif
     if (keep && !c->err) {
         *dev_out = dbig;
     } else {
@@ -1800,7 +1826,7 @@ int p3g_reduce(u32 si, u64 h, u32 g, u32 omega, const u32* points, u64 n_points,
 }
 
 void p3g_times(double* out) {
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 16; i++) {
         out[i] = 0;
         for (int k = 0; k < MAX_SLOTS; k++) out[i] += g_slot[k].t[i];
     }
