@@ -177,6 +177,23 @@ xychart-beta
 | 80 | 2 leaves + fold | 191.3 + 44.5 = 235.8 s | 102.6 + 24.0 = 126.6 s | 1.9 | 238 GiB | 289 GiB |
 | 160 | 4 leaves + fold | 383.0 + 95.6 = 478.6 s | 201.7 + 49.9 = 251.6 s | 1.9 | 238 GiB | 294 GiB |
 
+Peak memory by block size, CPU (the GPU hybrid takes 10 to 20% more host memory where it was read, plus the card's
+24 GB):
+
+```mermaid
+xychart-beta
+    title "Peak memory, CPU, by transfers in the block"
+    x-axis "transfers in the block (not to scale)" [2, 8, 16, 24, 42, 80, 160]
+    y-axis "GiB" 0 --> 300
+    bar [10, 40, 79, 146, 242, 238, 238]
+```
+
+Memory follows the size of one proof, about 5 to 6 GiB a transfer, and stops growing at 42 transfers: above that
+the block is leaves, and the leaves are proved one after another. So the leaf size sets the machine: 8-transfer
+leaves fit in 64 GB (40 GiB measured), 16 in 128 GB (79 GiB), 40 in 256 GB (about 240 GiB). Smaller leaves mean
+more of them, and one fold takes at most 4, so small leaves need the second level of folds; folds over small leaves
+are not measured.
+
 Times are proving only. Building and preparing a circuit is left out: it depends only on its size, so a prover
 pays it once for each leaf size (at 42 transfers: 31 s to prepare).
 
