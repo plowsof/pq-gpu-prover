@@ -48,6 +48,7 @@ extern "C" {
         g_small: u32, g_big: u32, one: u32, out: *mut u32, out_pitch: u64, keep: i32, dev_out: *mut *mut u32,
     ) -> i32;
     fn p3g_mem_free() -> u64;
+    fn p3g_qpin(slot: u32, words: u64) -> *mut u32;
     fn p3g_give_leaves(slot: u32, leaves: *mut u32);
     fn p3g_absorb(slot: u32, m: *const u32, rows: u64, cw: u64, c0: u64, w: u64, st: *mut u32) -> i32;
     fn p3g_lde(
@@ -546,8 +547,35 @@ fn slices(req: &LdeRequest<'_>, h: usize, cw: usize, slots: &[u32], st: *mut u32
     if done == ranges.len() { Ok(()) } else { Err(()) }
 }
 
-/// Ask for transparent huge pages on a big fresh buffer: 512 times fewer first-touch faults as it is filled.
+static T_FAULT: AtomicUsize = AtomicUsize::new(0);
+
+/// Seconds spent touching fresh output buffers in advance (P3GPU_PREFAULT=1), summed.
+pub fn prefault_seconds() -> f64 {
+    T_FAULT.load(Ordering::Relaxed) as f64 / 1e6
+}
+
+/// Ask for transparent huge pages on a big fresh buffer: 512 times fewer first-touch faults as it is filled. With
+/// P3GPU_PREFAULT=1 its pages are also touched now, on many threads, to time that apart from the copies.
 fn huge_pages(v: &mut [u32]) {
+    huge_pages_only(v);
+    if std::env::var_os("P3GPU_PREFAULT").is_some() && v.len() > 1 << 24 {
+        let t = std::time::Instant::now();
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(32);
+        let per = v.len().div_ceil(threads).next_multiple_of(1024);
+        std::thread::scope(|sc| {
+            for c in v.chunks_mut(per) {
+                sc.spawn(move || {
+                    for i in (0..c.len()).step_by(1024) {
+                        c[i] = 0;
+                    }
+                });
+            }
+        });
+        add(&T_FAULT, t);
+    }
+}
+
+fn huge_pages_only(v: &mut [u32]) {
     #[cfg(target_os = "linux")]
     {
         extern "C" {
@@ -775,9 +803,13 @@ fn quotient_hook(req: &QuotientRequest<'_>) -> Option<Vec<u32>> {
     }
     if std::env::var_os("P3GPU_STATS").is_some() {
         eprintln!(
-            "quotient: {} rows, {} instructions, {} base and {} extension registers, main width {}, perm width {}",
-            req.rows, req.code.len() / 4, req.base_regs, req.ext_regs, req.main_width, req.perm_width
+            "quotient: {} rows, {} instructions, {} base and {} extension registers, main width {}, perm width {}{}",
+            req.rows, req.code.len() / 4, req.base_regs, req.ext_regs, req.main_width, req.perm_width,
+            if req.stream.is_some() { ", streamed" } else { "" }
         );
+    }
+    if let Some(src) = req.stream {
+        return quotient_streamed(req, src);
     }
     let t0 = std::time::Instant::now();
     let g = SlotGuard::take();
@@ -799,6 +831,107 @@ fn quotient_hook(req: &QuotientRequest<'_>) -> Option<Vec<u32>> {
     if rc != 0 {
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
         return None;
+    }
+    add(&T_Q, t0);
+    Q_CALLS.fetch_add(1, Ordering::SeqCst);
+    Some(out)
+}
+
+/// A quotient whose traces are too big to copy out whole: pieces of rows, each followed by the next rows of its
+/// last rows, go through the card. Two slots take alternate pieces; for each, host threads copy the rows from the
+/// source straight into the slot's page-locked buffer, so its copy to the card needs no staging, while the other
+/// slot's piece is on the card.
+fn quotient_streamed(req: &QuotientRequest<'_>, src: &dyn p3_batch_stark::gpu_hook::RowSource) -> Option<Vec<u32>> {
+    let d = req.ext_degree;
+    let (mw, pw, qw) = (req.main_width, req.prep_width, req.perm_width);
+    let width = (mw + pw + qw).max(1);
+    let next = req.next_step;
+    let bytes = std::env::var("P3GPU_QUOTIENT_PIECE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512) << 20;
+    let mut chunk = req.rows;
+    while chunk > 1024 && (chunk + next) * width * 4 > bytes {
+        chunk /= 2;
+    }
+    if req.rows % chunk != 0 {
+        return None;
+    }
+    let n = chunk + next;
+    let pieces = req.rows / chunk;
+    let t0 = std::time::Instant::now();
+    let gs = SlotGuard::take_two();
+    add(&T_WAIT, t0);
+    let t0 = std::time::Instant::now();
+    let mut out = vec![0u32; req.rows * d];
+    let next_piece = AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let (t_gather, t_card) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let out_addr = out.as_mut_ptr() as usize;
+    let threads = std::thread::available_parallelism().map_or(8, |v| v.get()).clamp(2, 32) / 2;
+    std::thread::scope(|sc| {
+        for g in &gs {
+            let slot = g.0;
+            let (next_piece, failed, t_gather, t_card) = (&next_piece, &failed, &t_gather, &t_card);
+            sc.spawn(move || {
+                let buf = unsafe { p3g_qpin(slot, (n * width) as u64) };
+                if buf.is_null() {
+                    failed.store(true, Ordering::SeqCst);
+                    return;
+                }
+                loop {
+                    let i = next_piece.fetch_add(1, Ordering::SeqCst);
+                    if i >= pieces || failed.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let r0 = i * chunk;
+                    let tg = std::time::Instant::now();
+                    // main, then prep, then perm, each n rows, one after another in the page-locked buffer
+                    let all = unsafe { std::slice::from_raw_parts_mut(buf, n * width) };
+                    let (main, rest) = all.split_at_mut(n * mw);
+                    let (prep, rest) = rest.split_at_mut(n * pw);
+                    let perm = &mut rest[..n * qw];
+                    std::thread::scope(|ts| {
+                        for (part, w, dst) in [(0usize, mw, main), (1, pw, prep), (2, qw, perm)] {
+                            if w == 0 {
+                                continue;
+                            }
+                            let per = n.div_ceil(threads).max(64);
+                            for (k, piece) in dst.chunks_mut(per * w).enumerate() {
+                                let rows = piece.len() / w;
+                                ts.spawn(move || src.rows(part, r0 + k * per, rows, piece));
+                            }
+                        }
+                    });
+                    t_gather.fetch_add(tg.elapsed().as_micros() as usize, Ordering::Relaxed);
+                    let tc = std::time::Instant::now();
+                    let sel: [*const u32; 4] = req.selectors.map(|s| s[r0..].as_ptr());
+                    let (mp, pp, qp) = (buf as *const u32, unsafe { buf.add(n * mw) } as *const u32, unsafe { buf.add(n * (mw + pw)) } as *const u32);
+                    let rc = unsafe {
+                        p3g_quotient(
+                            slot, req.code.as_ptr(), (req.code.len() / 4) as u64, req.base_consts.as_ptr(),
+                            req.base_consts.len() as u64, req.ext_consts.as_ptr(), (req.ext_consts.len() / d) as u64,
+                            chunk as u64, next as u64, n as u64, mp, mw as u64, pp, pw as u64, qp, qw as u64,
+                            n.max(1) as u64, sel.as_ptr(), word(F::from_u32(3)), (out_addr as *mut u32).add(r0 * d),
+                        )
+                    };
+                    t_card.fetch_add(tc.elapsed().as_micros() as usize, Ordering::Relaxed);
+                    if rc != 0 {
+                        failed.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    drop(gs);
+    if failed.load(Ordering::SeqCst) {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if std::env::var_os("P3GPU_STATS").is_some() {
+        eprintln!(
+            "streamed quotient 2^{} rows x {width} words, {pieces} pieces of 2^{} rows on 2 slots: {:.2} s (busy: copying rows {:.2}, card {:.2})",
+            req.rows.trailing_zeros(), chunk.trailing_zeros(), t0.elapsed().as_secs_f64(),
+            t_gather.load(Ordering::Relaxed) as f64 / 1e6, t_card.load(Ordering::Relaxed) as f64 / 1e6
+        );
     }
     add(&T_Q, t0);
     Q_CALLS.fetch_add(1, Ordering::SeqCst);

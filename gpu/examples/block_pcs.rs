@@ -3,7 +3,7 @@
 //! 2^13, 2^21, 2^23, 2^17, 2^5; widths 8, 64, 920, 1968, 8, 16) with random values, committed with the block
 //! proof's PCS (TwoAdicFriPcs, blowup 2, BLAKE2s tree, 214 queries, 24 bits of grinding) and opened at a random
 //! point and its next row, as the prover opens them. `shrink` takes that many bits off every height (to try it on
-//! a small machine). Prints the seconds of each phase, the root and a digest of the opened values, to compare the two modes.
+//! a small machine); BLOCK_PCS_NO_OPEN=1 times the commitment only. Prints the seconds of each phase, the root and a digest of the opened values, to compare the two modes.
 use std::time::Instant;
 
 use p3_commit::{ExtensionMmcs, OpeningRequest, Pcs, PolynomialSpace};
@@ -78,12 +78,27 @@ fn main() {
             .collect();
         let domains: Vec<_> = evals.iter().map(|e| e.0).collect();
         let c0 = pq_gpu_prover::c_times();
+        let f0 = pq_gpu_prover::prefault_seconds();
         let t = Instant::now();
         let (root, data) = <ThePcs as Pcs<EF, Ch>>::commit(&pcs, evals).expect("commit");
         let commit = t.elapsed().as_secs_f64();
         let c1 = pq_gpu_prover::c_times();
         let zeta = EF::from_basis_coefficients_fn(|i| F::from_u32(0x1234_5678 + 7 * i as u32));
         let points: Vec<Vec<EF>> = domains.iter().map(|d| vec![zeta, d.next_point(zeta).unwrap()]).collect();
+        if std::env::var_os("BLOCK_PCS_NO_OPEN").is_some() {
+            let t = Instant::now();
+            drop(data);
+            println!(
+                "{mode} run {rep}: commit {commit:.2} s, free {:.2} s; root {:02x}{:02x}{:02x}{:02x}",
+                t.elapsed().as_secs_f64(), root.as_ref()[0][0], root.as_ref()[0][1], root.as_ref()[0][2], root.as_ref()[0][3]
+            );
+            let r: Vec<f64> = c1.iter().zip(c0).map(|(a, b)| a - b).collect();
+            println!(
+                "  columns: gathering {:.2}, waiting for a stage {:.2}, scattering {:.2}, waiting for a piece {:.2}; LDE kernels on the device {:.2}; touching output pages first {:.2}",
+                r[9], r[10], r[11], r[12], r[13], pq_gpu_prover::prefault_seconds() - f0
+            );
+            continue;
+        }
         let mut ch = Ch::new(Vec::new());
         let t = Instant::now();
         let (opened, proof) = <ThePcs as Pcs<EF, Ch>>::open(&pcs, vec![OpeningRequest { prover_data: &data, points }], &mut ch)
@@ -107,8 +122,8 @@ fn main() {
         );
         // seconds summed over slots (csrc/p3gpu.cu's timers)
         println!(
-            "  C side: LDE in {:.2}, kernel launches {:.2}, out {:.2}; tree in {:.2}, kernels {:.2}, out {:.2}; columns: gathering {:.2}, waiting for a stage {:.2}, scattering {:.2}, waiting for a piece {:.2}; LDE kernels on the device {:.2}",
-            r[0], r[1], r[2], r[3], r[4], r[5], r[9], r[10], r[11], r[12], r[13]
+            "  C side: LDE in {:.2}, kernel launches {:.2}, out {:.2}; tree in {:.2}, kernels {:.2}, out {:.2}; columns: gathering {:.2}, waiting for a stage {:.2}, scattering {:.2}, waiting for a piece {:.2}; LDE kernels on the device {:.2}; touching output pages first {:.2}",
+            r[0], r[1], r[2], r[3], r[4], r[5], r[9], r[10], r[11], r[12], r[13], pq_gpu_prover::prefault_seconds() - f0
         );
     }
 }

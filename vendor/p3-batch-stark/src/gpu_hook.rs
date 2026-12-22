@@ -74,6 +74,17 @@ pub struct QuotientRequest<'a> {
     /// `perm` (left empty). Each is a bit-reversed LDE on the coset the quotient domain is a prefix of: row r
     /// of the quotient domain is row bitrev(r) of its first `rows` rows. Widths come from the device.
     pub device: Option<DeviceSources>,
+    /// Added: the traces too big to copy out whole, as a source of rows in place of `main`, `prep` and `perm`
+    /// (left empty): the hook takes the rows it needs, piece by piece, and returns the whole quotient. Set only
+    /// with set_quotient_rows.
+    pub stream: Option<&'a dyn RowSource>,
+}
+
+/// Rows of the traces on the quotient domain, for a hook that copies them out itself (QuotientRequest::stream).
+pub trait RowSource: Sync {
+    /// Rows r0 .. r0 + n of `part` (0: main, 1: preprocessed, 2: permutation), row-major, into `out`; row indices
+    /// wrap around the matrix's height.
+    fn rows(&self, part: usize, r0: usize, n: usize, out: &mut [u32]);
 }
 
 #[derive(Clone, Copy, Debug)]

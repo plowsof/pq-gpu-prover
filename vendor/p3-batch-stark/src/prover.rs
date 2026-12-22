@@ -956,6 +956,7 @@ where
             crate::gpu_hook::words(&sels.inv_vanishing)?,
         ],
         device: Some(device),
+        stream: None,
     };
     let out = h(&req)?;
     if out.len() != quotient_size * ext_degree {
@@ -1084,9 +1085,7 @@ where
         while chunk > 1 && (chunk + if chunk < quotient_size { next_step } else { 0 }) * width.max(1) > max {
             chunk /= 2;
         }
-        if chunk < quotient_size
-            && (!crate::gpu_hook::quotient_rows() || chunk < 1024 || (perm_w > 0 && opt_permutation_on_quotient_domain.map(|m| m.height()) != Some(quotient_size)))
-        {
+        if chunk < quotient_size && !crate::gpu_hook::quotient_rows() {
             return None;
         }
         let w = |v: &[Val<SC>]| crate::gpu_hook::words(v).map(|x| x.to_vec());
@@ -1098,6 +1097,64 @@ where
             crate::gpu_hook::words(&sels.is_transition)?,
             crate::gpu_hook::words(&sels.inv_vanishing)?,
         ];
+        // Too big to copy out whole: the hook takes the rows it needs from a source.
+        if chunk < quotient_size {
+            struct Src<G>(G);
+            impl<G: Fn(usize, usize, usize, &mut [u32]) + Sync> crate::gpu_hook::RowSource for Src<G> {
+                fn rows(&self, part: usize, r0: usize, n: usize, out: &mut [u32]) {
+                    (self.0)(part, r0, n, out)
+                }
+            }
+            let mats = [Some(trace_on_quotient_domain), preprocessed_on_quotient_domain, opt_permutation_on_quotient_domain];
+            let src = Src(move |part: usize, r0: usize, n: usize, out: &mut [u32]| {
+                let Some(m) = mats[part] else { return };
+                let (h, w) = (m.height(), m.width());
+                if w == 0 {
+                    return;
+                }
+                for (j, row) in out.chunks_exact_mut(w).take(n).enumerate() {
+                    let src = m.row_slice((r0 + j) % h).unwrap();
+                    // words() succeeded above for this field
+                    row.copy_from_slice(crate::gpu_hook::words(&src).unwrap());
+                }
+            });
+            let req = crate::gpu_hook::QuotientRequest {
+                field: core::any::type_name::<Val<SC>>(),
+                challenge: core::any::type_name::<SC::Challenge>(),
+                ext_degree,
+                code: &prog.code,
+                base_regs: prog.base_regs,
+                ext_regs: prog.ext_regs,
+                base_consts: &base_consts,
+                ext_consts: &ext_consts,
+                rows: quotient_size,
+                next_step,
+                data_rows: 0,
+                main: &[],
+                main_width,
+                prep: &[],
+                prep_width: preprocessed_on_quotient_domain.map_or(0, |p| p.width()),
+                perm: &[],
+                perm_width,
+                perm_height,
+                selectors: sel_words.map(|s| &s[..quotient_size]),
+                device: None,
+                stream: Some(&src),
+            };
+            let out = h(&req)?;
+            if out.len() != quotient_size * ext_degree {
+                return None;
+            }
+            let from_word = |x: u32| -> Val<SC> {
+                // words() above succeeded, so Val is one u32.
+                unsafe { core::mem::transmute_copy::<u32, Val<SC>>(&x) }
+            };
+            return Some(
+                out.chunks_exact(ext_degree)
+                    .map(|c| SC::Challenge::from_basis_coefficients_fn(|d| from_word(c[d])))
+                    .collect::<Vec<SC::Challenge>>(),
+            );
+        }
         let mut out: Vec<u32> = Vec::with_capacity(quotient_size * ext_degree);
         for r0 in (0..quotient_size).step_by(chunk) {
             let whole = chunk == quotient_size;
@@ -1132,6 +1189,7 @@ where
                 perm_height: if whole { perm_height } else { n },
                 selectors: sel_words.map(|s| &s[r0..r0 + chunk]),
                 device: None,
+                stream: None,
             };
             let part = h(&req)?;
             if part.len() != chunk * ext_degree {

@@ -115,6 +115,8 @@ struct Slot {
     u32* leaves;   // set by p3g_blake2s_lde: the leaf digests of its LDE, which the next p3g_tree takes as layer 0
     u32* pin;
     size_t pin_words;
+    u32* qpin;  // page-locked input buffer the caller fills (p3g_qpin): copies from it go straight to the device
+    size_t qpin_words;
     double t[16];  // seconds: LDE copy in, kernels, copy out; tree copy in, kernels, copy out; quotient the same;
                    // then column copies: gathering, waiting for a stage buffer to be free, scattering, waiting for a
                    // piece to come back, and the LDE kernels as the device timed them
@@ -166,7 +168,8 @@ static void par_memcpy(char* dst, const char* src, size_t n) {
 }
 static void h2d(Slot* c, void* d, const void* h, size_t b) {
     if (!d) { c->err = 1; return; }
-    if (b < 2 * STAGE_BYTES || getenv("P3GPU_NO_STAGE")) { h2d_direct(c, d, h, b); return; }
+    bool locked = c->qpin && (const char*)h >= (const char*)c->qpin && (const char*)h + b <= (const char*)(c->qpin + c->qpin_words);
+    if (locked || b < 2 * STAGE_BYTES || getenv("P3GPU_NO_STAGE")) { h2d_direct(c, d, h, b); return; }
     for (int k = 0; k < 2; k++) {
         if (!c->stage[k]) {
             if (cudaMallocHost(&c->stage[k], STAGE_BYTES) != cudaSuccess ||
@@ -252,6 +255,18 @@ static void h2d_cols(Slot* c, u32* d, const u32* src, u64 rows, u64 pitch, u64 c
         cudaEventRecord(c->staged[k], c->s);
     }
 }
+#include <immintrin.h>
+// One row piece out of a stage buffer with streaming stores, which write whole cache lines without first reading
+// them; for pieces of a multiple of 32 bytes, 32-byte aligned (P3GPU_NT=1 picks this, to compare).
+__attribute__((target("avx2"))) static void copy_nt(u32* dst, const u32* src, u64 words) {
+    for (u64 i = 0; i < words; i += 8)
+        _mm256_stream_si256((__m256i*)(dst + i), _mm256_loadu_si256((const __m256i*)(src + i)));
+}
+static int use_nt() {
+    static int v = -1;
+    if (v < 0) v = getenv("P3GPU_NT") != 0;
+    return v;
+}
 // A device matrix of rows x cw into columns c0 .. c0 + cw of a host matrix (pitch words a row): the card copies a
 // piece into one stage buffer while host threads scatter the piece before out of the other.
 static void d2h_cols(Slot* c, u32* dst, u64 pitch, u64 c0, const u32* d, u64 rows, u64 cw) {
@@ -282,8 +297,14 @@ static void d2h_cols(Slot* c, u32* dst, u64 pitch, u64 c0, const u32* d, u64 row
         double w1 = now_s();
         u64 r0 = i * per, n = rows - r0 < per ? rows - r0 : per;
         const u32* st = (const u32*)c->stage[k];
-        if (cw == pitch)
+        bool nt = use_nt() && cw % 8 == 0 && pitch % 8 == 0 && c0 % 8 == 0 && ((uintptr_t)dst & 31) == 0;
+        if (cw == pitch && !nt)
             par_for(n, [=](u64 a, u64 b) { memcpy(dst + (r0 + a) * pitch, st + a * cw, (b - a) * cw * 4); });
+        else if (nt)
+            par_for(n, [=](u64 a, u64 b) {
+                for (u64 r = a; r < b; r++) copy_nt(dst + (r0 + r) * pitch + c0, st + r * cw, cw);
+                _mm_sfence();
+            });
         else
             par_for(n, [=](u64 a, u64 b) {
                 for (u64 r = a; r < b; r++) memcpy(dst + (r0 + r) * pitch + c0, st + r * cw, cw * 4);
@@ -1823,6 +1844,17 @@ int p3g_reduce(u32 si, u64 h, u32 g, u32 omega, const u32* points, u64 n_points,
     dfree(c, dterms);
     dfree(c, dout);
     return c->err;
+}
+
+// The slot's page-locked input buffer, at least `words` long (kept for the next call), or null.
+u32* p3g_qpin(u32 si, u64 words) {
+    Slot* c = slot(si);
+    if (words > c->qpin_words) {
+        if (c->qpin) hfree_pinned(c->qpin);
+        c->qpin = (u32*)halloc_pinned(words * 4);
+        c->qpin_words = c->qpin ? words : 0;
+    }
+    return c->qpin;
 }
 
 void p3g_times(double* out) {
