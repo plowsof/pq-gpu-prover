@@ -1445,6 +1445,9 @@ FN void ext_mul(const u32* a, const u32* b, u32* c, u32 w) {
     for (int k = 0; k < QD; k++) c[k] = t[k];
 }
 
+struct QuotientK;
+template <int NB, int NE> DEV void quotient_row(const QuotientK& k, u64 t);
+
 struct QuotientK {
     const u32* code;
     u64 n_ins;
@@ -1464,63 +1467,129 @@ struct QuotientK {
     unsigned log_rows;
     u64 wrap;  // rows held in main and prep: the next row of row r is row (r + next) % wrap
     int add_out;  // non-zero: add into out instead of writing it
+    // non-zero: thread t does row bitrev(t, log_rows), so that it reads row t of each bit-reversed source (reads of
+    // neighbouring threads are neighbours); the selectors are given, and out is left, in that order too
+    unsigned tbr;
     DEV u64 src(u64 r) const { return brev ? bitrev(r, log_rows) : r; }
-    DEV void operator()(u64 r) const {
-        u32 b[Q_BASE_REGS];
-        u32 e[Q_EXT_REGS][QD];
-        u32 acc[QD];
-        for (int k = 0; k < QD; k++) acc[k] = 0;
-        u64 rn = src((r + next) % wrap);
-        u64 rc = src(r);
-        for (u64 i = 0; i < n_ins; i++) {
-            const u32* in = code + 4 * i;
-            u32 o = in[0], d = in[1], x = in[2], y = in[3];
-            switch (o) {
-            case B_MAIN: b[d] = main[(y ? rn : rc) * mw + x]; break;
-            case B_PREP: b[d] = prep[(y ? rn : rc) * pw + x]; break;
-            case B_CONST: b[d] = bconst[x]; break;
-            case B_FIRST: b[d] = sel[0][r]; break;
-            case B_LAST: b[d] = sel[1][r]; break;
-            case B_TRANS: b[d] = sel[2][r]; break;
-            case B_ADD: b[d] = madd(b[x], b[y]); break;
-            case B_SUB: b[d] = msub(b[x], b[y]); break;
-            case B_MUL: b[d] = mmul(b[x], b[y]); break;
-            case B_NEG: b[d] = msub(0, b[x]); break;
-            case E_PERM: {
-                u64 row = src((y ? r + next : r) % permh) * permw + (u64)x * QD;
-                for (int k = 0; k < QD; k++) e[d][k] = perm[row + k];
-                break;
-            }
-            case E_CONST: for (int k = 0; k < QD; k++) e[d][k] = econst[(u64)x * QD + k]; break;
-            case E_FROM_B: {
-                u32 v = b[x];
-                e[d][0] = v;
-                for (int k = 1; k < QD; k++) e[d][k] = 0;
-                break;
-            }
-            case E_ADD: for (int k = 0; k < QD; k++) e[d][k] = madd(e[x][k], e[y][k]); break;
-            case E_SUB: for (int k = 0; k < QD; k++) e[d][k] = msub(e[x][k], e[y][k]); break;
-            case E_MUL: ext_mul(e[x], e[y], e[d], w); break;
-            case E_NEG: for (int k = 0; k < QD; k++) e[d][k] = msub(0, e[x][k]); break;
-            case B_ACC: {
-                u32 v = b[x];
-                for (int k = 0; k < QD; k++) acc[k] = madd(acc[k], mmul(econst[(u64)y * QD + k], v));
-                break;
-            }
-            case E_ACC: {
-                u32 t[QD];
-                ext_mul(econst + (u64)y * QD, e[x], t, w);
-                for (int k = 0; k < QD; k++) acc[k] = madd(acc[k], t[k]);
-                break;
-            }
-            }
+    DEV void operator()(u64 t) const { quotient_row<Q_BASE_REGS, Q_EXT_REGS>(*this, t); }
+};
+
+// One row of the quotient with NB base and NE extension registers (the program must use no more).
+template <int NB, int NE> DEV void quotient_row(const QuotientK& k, u64 t) {
+    u32 b[NB];
+    u32 e[NE][QD];
+    u32 acc[QD];
+    for (int j = 0; j < QD; j++) acc[j] = 0;
+    u64 r = k.tbr ? bitrev(t, k.log_rows) : t;
+    u64 rn = k.src((r + k.next) % k.wrap);
+    u64 rc = k.src(r);
+    const u32* const* sel = k.sel;
+    for (u64 i = 0; i < k.n_ins; i++) {
+        const u32* in = k.code + 4 * i;
+        u32 o = in[0], d = in[1], x = in[2], y = in[3];
+        switch (o) {
+        case B_MAIN: b[d] = k.main[(y ? rn : rc) * k.mw + x]; break;
+        case B_PREP: b[d] = k.prep[(y ? rn : rc) * k.pw + x]; break;
+        case B_CONST: b[d] = k.bconst[x]; break;
+        case B_FIRST: b[d] = sel[0][t]; break;
+        case B_LAST: b[d] = sel[1][t]; break;
+        case B_TRANS: b[d] = sel[2][t]; break;
+        case B_ADD: b[d] = madd(b[x], b[y]); break;
+        case B_SUB: b[d] = msub(b[x], b[y]); break;
+        case B_MUL: b[d] = mmul(b[x], b[y]); break;
+        case B_NEG: b[d] = msub(0, b[x]); break;
+        case E_PERM: {
+            u64 row = k.src((y ? r + k.next : r) % k.permh) * k.permw + (u64)x * QD;
+            for (int j = 0; j < QD; j++) e[d][j] = k.perm[row + j];
+            break;
         }
-        u32 inv = sel[3][r];
-        if (add_out) {
-            for (int k = 0; k < QD; k++) out[r * QD + k] = madd(out[r * QD + k], mmul(acc[k], inv));
-        } else {
-            for (int k = 0; k < QD; k++) out[r * QD + k] = mmul(acc[k], inv);
+        case E_CONST: for (int j = 0; j < QD; j++) e[d][j] = k.econst[(u64)x * QD + j]; break;
+        case E_FROM_B: {
+            u32 v = b[x];
+            e[d][0] = v;
+            for (int j = 1; j < QD; j++) e[d][j] = 0;
+            break;
         }
+        case E_ADD: for (int j = 0; j < QD; j++) e[d][j] = madd(e[x][j], e[y][j]); break;
+        case E_SUB: for (int j = 0; j < QD; j++) e[d][j] = msub(e[x][j], e[y][j]); break;
+        case E_MUL: ext_mul(e[x], e[y], e[d], k.w); break;
+        case E_NEG: for (int j = 0; j < QD; j++) e[d][j] = msub(0, e[x][j]); break;
+        case B_ACC: {
+            u32 v = b[x];
+            for (int j = 0; j < QD; j++) acc[j] = madd(acc[j], mmul(k.econst[(u64)y * QD + j], v));
+            break;
+        }
+        case E_ACC: {
+            u32 tmp[QD];
+            ext_mul(k.econst + (u64)y * QD, e[x], tmp, k.w);
+            for (int j = 0; j < QD; j++) acc[j] = madd(acc[j], tmp[j]);
+            break;
+        }
+        }
+    }
+    u32 inv = sel[3][t];
+    if (k.add_out) {
+        for (int j = 0; j < QD; j++) k.out[t * QD + j] = madd(k.out[t * QD + j], mmul(acc[j], inv));
+    } else {
+        for (int j = 0; j < QD; j++) k.out[t * QD + j] = mmul(acc[j], inv);
+    }
+}
+
+template <int NB, int NE> struct QuotientRun {
+    QuotientK k;
+    DEV void operator()(u64 t) const { quotient_row<NB, NE>(k, t); }
+};
+
+// The registers a program uses: one more than the highest index of each file.
+static void q_regs(const u32* code, u64 n_ins, unsigned* nb, unsigned* ne) {
+    unsigned b = 0, e = 0;
+    auto B = [&](u32 r) { if (r + 1 > b) b = r + 1; };
+    auto E = [&](u32 r) { if (r + 1 > e) e = r + 1; };
+    for (u64 i = 0; i < n_ins; i++) {
+        const u32* in = code + 4 * i;
+        u32 o = in[0], d = in[1], x = in[2], y = in[3];
+        switch (o) {
+        case B_MAIN: case B_PREP: case B_CONST: case B_FIRST: case B_LAST: case B_TRANS: B(d); break;
+        case B_ADD: case B_SUB: case B_MUL: B(d); B(x); B(y); break;
+        case B_NEG: B(d); B(x); break;
+        case E_PERM: case E_CONST: E(d); break;
+        case E_FROM_B: E(d); B(x); break;
+        case E_ADD: case E_SUB: case E_MUL: E(d); E(x); E(y); break;
+        case E_NEG: E(d); E(x); break;
+        case B_ACC: B(x); break;
+        case E_ACC: E(x); break;
+        default: b = Q_BASE_REGS + 1; break;
+        }
+    }
+    *nb = b;
+    *ne = e;
+}
+
+// The quotient kernel over n rows with the fewest registers the program (host copy: code) fits in: they live in
+// local memory, so fewer of them means fewer cache misses.
+static void launch_quotient(Slot* c, const QuotientK& k, u64 n, const u32* code) {
+    unsigned nb, ne;
+    q_regs(code, k.n_ins, &nb, &ne);
+    if (nb <= 32 && ne <= 16) {
+        QuotientRun<32, 16> q = {k};
+        launch(c, q, n);
+    } else if (nb <= 64 && ne <= 32) {
+        QuotientRun<64, 32> q = {k};
+        launch(c, q, n);
+    } else {
+        launch(c, k, n);
+    }
+}
+
+// dst[t] = src[bitrev(t, log)], words words a row (bitrev is its own inverse, so this also undoes itself).
+struct BitrevRowsK {
+    const u32* src;
+    u32* dst;
+    unsigned log;
+    u64 words;
+    DEV void operator()(u64 i) const {
+        u64 t = i / words, j = i - t * words;
+        dst[i] = src[bitrev(t, log) * words + j];
     }
 };
 
@@ -1597,7 +1666,7 @@ int p3g_quotient_dev(u32 si, const u32* code, u64 n_ins, const u32* bconst, u64 
                    main, mw, prep, pw, perm, permw, rows,
                    {(const u32*)up[3].d, (const u32*)up[4].d, (const u32*)up[5].d, (const u32*)up[6].d}, w, dout,
                    1, log_rows, rows};
-    if (!c->err) launch(c, k, rows);
+    if (!c->err) launch_quotient(c, k, rows, code);
     dsync(c);
     double t2 = now_s();
     c->t[7] += t2 - t1;
@@ -2886,6 +2955,15 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
         up[i].d = dalloc(c, up[i].bytes);
         if (up[i].bytes) h2d(c, up[i].d, up[i].h, up[i].bytes);
     }
+    unsigned log_rows = b2_log2(rows);
+    // the selectors in bit-reversed order, for threads that take rows in that order
+    for (int i = 3; i < 7 && !c->err; i++) {
+        u32* t = (u32*)dalloc(c, rows * 4);
+        BitrevRowsK pk = {(const u32*)up[i].d, t, log_rows, 1};
+        if (!c->err) launch(c, pk, rows);
+        dfree(c, up[i].d);
+        up[i].d = t;
+    }
     u32* dout = (u32*)dalloc(c, rows * QD * 4);
     if (dout) dzero(c, dout, rows * QD * 4);
     unsigned short* hmap = (unsigned short*)calloc(B2_ROWS * B2_WIDTH, sizeof(unsigned short));
@@ -2894,7 +2972,6 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
 #else
     unsigned short* map = hmap;
 #endif
-    unsigned log_rows = b2_log2(rows);
     double t_lde = 0;
     u64 cols = 0;
     for (u32 g = 0; g < n_groups && !c->err && hmap; g++) {
@@ -2917,16 +2994,21 @@ int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, cons
         QuotientK k = {(const u32*)up[0].d + code_off[g] * 4, code_off[g + 1] - code_off[g], (const u32*)up[1].d,
                        (const u32*)up[2].d, rows, next, m, gw, prep, pw, perm, permw, rows,
                        {(const u32*)up[3].d, (const u32*)up[4].d, (const u32*)up[5].d, (const u32*)up[6].d}, w, dout,
-                       1, log_rows, rows, 1};
-        if (!c->err) launch(c, k, rows);
+                       1, log_rows, rows, 1, 1};
+        if (!c->err) launch_quotient(c, k, rows, code + code_off[g] * 4);
         dsync(c);
         dfree(c, m);
     }
     if (!hmap) c->err = 1;
-    if (!c->err) d2h(c, out, dout, rows * QD * 4);
+    // back to the quotient domain's order
+    u32* dnat = (u32*)dalloc(c, rows * QD * 4);
+    BitrevRowsK uk = {dout, dnat, log_rows, QD};
+    if (!c->err) launch(c, uk, rows * QD);
+    if (!c->err) d2h(c, out, dnat, rows * QD * 4);
     dsync(c);
     for (int i = 0; i < 7; i++) dfree(c, up[i].d);
     dfree(c, dout);
+    dfree(c, dnat);
 #ifdef __CUDACC__
     dfree(c, map);
 #endif

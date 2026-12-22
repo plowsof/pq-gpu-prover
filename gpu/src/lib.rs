@@ -1289,6 +1289,10 @@ pub fn check_device_quotients(on: bool) {
     p3_batch_stark::gpu_hook::set_check_device(on);
 }
 
+fn host_min_bytes() -> usize {
+    std::env::var("P3GPU_HOST_MIN_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) << 20
+}
+
 fn mat_host(handle: u64, mat: usize) -> Option<std::sync::Arc<Vec<u32>>> {
     with_reg(|r| r.get(&handle).and_then(|t| t.mats.get(mat)).and_then(|m| m.host.clone()))
 }
@@ -1556,16 +1560,25 @@ fn dev_commit(req: &p3_merkle_tree::device::DeviceCommitRequest<'_>) -> Option<p
             Some((inputs, _)) => inputs.len() * 4,
             None => (j.height << j.added_bits) * j.width * 4,
         };
-        // (a rebuilt table's inputs, a few MB, always stay)
-        if rb.is_some() {
+        // (a rebuilt table's inputs, a few MB, always stay; with set_host_backed, so do matrices under
+        // P3GPU_HOST_MIN_MB, default 256: only big ones go to host memory)
+        let small = host_ok && b < host_min_bytes();
+        if rb.is_some() || small {
             RESIDENT.fetch_add(b, Ordering::SeqCst);
+            RESIDENT_PEAK.fetch_max(RESIDENT.load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        if rb.is_some() || reserve(b) {
+        if rb.is_some() || small || reserve(b) {
             bytes += b;
             continue;
         }
         let alone = req.layers.iter().any(|l| l.matrices == [i]);
-        if !host_ok || rb.is_some() || !alone || j.width == 0 {
+        if !host_ok || !alone || j.width == 0 {
+            if host_ok && std::env::var_os("P3GPU_STATS").is_some() {
+                eprintln!(
+                    "device commit declined: no room for its 2^{} x {} matrix, which shares its tree layer",
+                    (j.height << j.added_bits).trailing_zeros(), j.width
+                );
+            }
             return decline(bytes, &host);
         }
         let lreq = LdeRequest {
