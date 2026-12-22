@@ -232,6 +232,7 @@ fn init() {
     INIT.call_once(|| {
         assert_eq!(unsafe { p3g_init() }, 0, "pq-gpu-prover: could not set up the GPU");
         p3_batch_stark::gpu_hook::set_clock(Some(clock_us));
+        clock_us();
         let n = std::env::var("P3GPU_SLOTS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4);
         let n = n.clamp(1, unsafe { p3g_max_slots() });
         *SLOTS.free.lock().unwrap() = (0..n).rev().collect();
@@ -243,6 +244,11 @@ fn init() {
 fn clock_us() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// Seconds since the hooks were first enabled: the clock of the P3GPU_STATS lines' "ended at".
+pub fn clock_seconds() -> f64 {
+    clock_us() as f64 / 1e6
 }
 
 /// Seconds p3-batch-stark spent gathering the traces for the quotient hook (summed over threads).
@@ -382,7 +388,7 @@ fn lde_hook(req: &LdeRequest<'_>) -> Option<Vec<u32>> {
     }
     cache_put(g.0, &out, dev);
     if std::env::var_os("P3GPU_STATS").is_some() && t0.elapsed().as_secs_f64() > 0.2 {
-        eprintln!("LDE 2^{} x {} on the card: {:.2} s", h.trailing_zeros(), req.width, t0.elapsed().as_secs_f64());
+        eprintln!("LDE 2^{} x {} on the card: {:.2} s (ended at {:.2})", h.trailing_zeros(), req.width, t0.elapsed().as_secs_f64(), clock_us() as f64 / 1e6);
     }
     add(&T_LDE, t0);
     LDE_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -485,11 +491,12 @@ fn lde_sliced(req: &LdeRequest<'_>, h: usize, forced: Option<usize>) -> Option<V
     drop(gs);
     if std::env::var_os("P3GPU_STATS").is_some() {
         eprintln!(
-            "sliced LDE 2^{} x {w} -> 2^{} rows, slices of {cw} on {} slots: {:.2} s",
+            "sliced LDE 2^{} x {w} -> 2^{} rows, slices of {cw} on {} slots: {:.2} s (ended at {:.2})",
             h.trailing_zeros(),
             big.trailing_zeros(),
             slots.len(),
-            t0.elapsed().as_secs_f64()
+            t0.elapsed().as_secs_f64(),
+            clock_us() as f64 / 1e6
         );
     }
     add(&T_LDE, t0);
@@ -765,6 +772,12 @@ fn tree_hook(t: &HookTypes, layers: &[HookLayer<'_>]) -> Option<Vec<Vec<u32>>> {
     }
     add(&T_TREE, t0);
     TREE_CALLS.fetch_add(1, Ordering::SeqCst);
+    if std::env::var_os("P3GPU_STATS").is_some() && t1.elapsed().as_secs_f64() > 0.2 {
+        eprintln!(
+            "tree over {} layers, {leaf_words} leaf words: {:.2} s, rows gathered in {:.2} s (ended at {:.2})",
+            layers.len(), t1.elapsed().as_secs_f64(), (t0 - t1).as_secs_f64(), clock_us() as f64 / 1e6
+        );
+    }
     let mut res = Vec::with_capacity(layers.len());
     let mut off = 0usize;
     for &p in &padded {

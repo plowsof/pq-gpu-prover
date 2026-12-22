@@ -77,6 +77,7 @@ fn main() {
             .map(|m| (<ThePcs as Pcs<EF, Ch>>::natural_domain_for_degree(&pcs, m.values.len() / m.width), m))
             .collect();
         let domains: Vec<_> = evals.iter().map(|e| e.0).collect();
+        eprintln!("commit starts at {:.2}", pq_gpu_prover::clock_seconds());
         let c0 = pq_gpu_prover::c_times();
         let f0 = pq_gpu_prover::prefault_seconds();
         let t = Instant::now();
