@@ -144,7 +144,9 @@ fn run(pcs: &ThePcs, set: &str, shrink: usize, mode: &str) -> Run {
             }))
         })
         .collect();
-    let proof_h = fnv(format!("{proof:?}").into_bytes());
+    let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).expect("proof as bytes");
+    println!("{mode}: proof {} bytes", bytes.len());
+    let proof_h = fnv(bytes);
     drop(datas);
     Run { roots, opened: opened_h, proof: proof_h }
 }
