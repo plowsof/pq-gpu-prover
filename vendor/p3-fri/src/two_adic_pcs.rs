@@ -553,6 +553,10 @@ where
     ) -> Result<(Self::Commitment, Self::ProverData), Self::ProverError> {
         let evaluations: Vec<_> = evaluations.into_iter().collect();
         if let Some(done) = self.commit_on_device(&evaluations) {
+            // Added in this copy: the traces are not needed past a device commit (crate::gpu_hook::release).
+            if let Some(release) = crate::gpu_hook::release() {
+                release(alloc::boxed::Box::new(evaluations));
+            }
             return Ok(done);
         }
         let ldes = self.coset_ldes(evaluations);

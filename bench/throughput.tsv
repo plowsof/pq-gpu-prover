@@ -1,0 +1,11 @@
+date_utc	commit	attempt	kept	gpu	cpu	log_rows	width	blowup	cpu_gcells_s	gpu_gcells_s	roots_equal	note
+2026-12-22T02:44:11Z	0c11f04+dirty	starting point: Poseidon2-era kernels with BLAKE2s trees	yes	NVIDIA GeForce RTX 4090	best 9.380 s, 0.440 billion cells/s
+AMD EPYC 7B13 64-Core Processor	20	1968	2	0.440	0.344	yes	
+2026-12-22T02:46:54Z	0c11f04+dirty	same code, with a time breakdown	no	NVIDIA GeForce RTX 4090	best 9.220 s, 0.448 billion cells/s
+AMD EPYC 7B13 64-Core Processor	20	1968	2	0.448	0.332	yes	
+2026-12-22T02:50:15Z	0c11f04+dirty	measure through the PCS commit; extensions kept on the card	yes	NVIDIA GeForce RTX 4090	best 5.381 s, 0.767 billion cells/s
+AMD EPYC 7B13 64-Core Processor	20	1968	2	0.767	1.999	yes	copied-back path 0.777
+2026-12-22T02:53:55Z	0c11f04+dirty	copy the trace in through two pinned 64 MB buffers, 8 copy threads	yes	NVIDIA GeForce RTX 4090	best 5.401 s, 0.764 billion cells/s
+AMD EPYC 7B13 64-Core Processor	20	1968	2	0.764	2.408	yes	copied-back path 0.753
+2026-12-22T03:01:55Z	0c11f04+dirty	free the 8 GB trace on a background thread after a device commit (release hook)	yes	NVIDIA GeForce RTX 4090	best 5.357 s, 0.770 billion cells/s
+AMD EPYC 7B13 64-Core Processor	20	1968	2	0.770	4.744	yes	copied-back path 0.759

@@ -229,6 +229,7 @@ pub fn disable() {
     RESIDENT_ON.store(false, Ordering::SeqCst);
     p3_merkle_tree::device::set_device_hooks(None);
     p3_fri::gpu_hook::set_open_hooks(None);
+    p3_fri::gpu_hook::set_release_hook(None);
     p3_batch_stark::gpu_hook::set_commit_quotient_evals(false);
     set_lde_hook(None);
     set_tree_hook(None);
@@ -913,6 +914,11 @@ static OPEN_HOOKS: p3_fri::gpu_hook::OpenHooks =
 /// Keep each proof's LDEs on the device from commit to opening: committed there, the quotient computed from
 /// them there, opened there; only digests, opened rows and the reduced openings come back. Commits that do not
 /// fit (P3GPU_RESIDENT_GB) run on the CPU, which gives the same proof.
+/// Frees what a device commit handed back on another thread, off the prover's path.
+fn release_later(what: Box<dyn std::any::Any + Send>) {
+    std::thread::spawn(move || drop(what));
+}
+
 pub fn enable_resident() {
     init();
     if let Some(gb) = std::env::var("P3GPU_RESIDENT_GB").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -924,6 +930,7 @@ pub fn enable_resident() {
     set_quotient_hook(Some(quotient_hook));
     p3_merkle_tree::device::set_device_hooks(Some(&DEVICE_HOOKS));
     p3_fri::gpu_hook::set_open_hooks(Some(&OPEN_HOOKS));
+    p3_fri::gpu_hook::set_release_hook(Some(release_later));
     p3_batch_stark::gpu_hook::set_commit_quotient_evals(true);
     if let Some(n) = std::env::var("P3GPU_PROOFS").ok().and_then(|v| v.parse::<usize>().ok()) {
         PROOFS_MAX.store(n, Ordering::SeqCst);

@@ -11,6 +11,7 @@
 #include <string.h>
 #include <mutex>
 #include <chrono>
+#include <thread>
 
 static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -71,6 +72,8 @@ FN u64 bitrev(u64 x, unsigned bits) {
 struct Slot {
 #ifdef __CUDACC__
     cudaStream_t s;
+    void* stage[2];     // page-locked buffers that big copies to the device go through
+    cudaEvent_t staged[2];  // each buffer's last copy, done when this fires
 #endif
     int err;
     u32* pin;
@@ -105,8 +108,46 @@ static void* dalloc(Slot* c, size_t bytes) {
 static void dfree(Slot* c, void* p) {
     if (p) cudaFreeAsync(p, c->s);
 }
-static void h2d(Slot* c, void* d, const void* h, size_t b) {
+static void h2d_direct(Slot* c, void* d, const void* h, size_t b) {
     if (!d || cudaMemcpyAsync(d, h, b, cudaMemcpyHostToDevice, c->s) != cudaSuccess) c->err = 1;
+}
+// Copies from ordinary (pageable) memory make CUDA bounce through its own small buffer, at about 10 GB/s. Big
+// copies here go through two page-locked buffers instead: host threads fill one while the other crosses PCIe.
+#define STAGE_BYTES ((size_t)64 << 20)
+#define STAGE_THREADS 8
+static void par_memcpy(char* dst, const char* src, size_t n) {
+    size_t per = (n + STAGE_THREADS - 1) / STAGE_THREADS;
+    std::thread th[STAGE_THREADS];
+    int k = 0;
+    for (size_t off = 0; off < n; off += per, k++) {
+        size_t m = n - off < per ? n - off : per;
+        th[k] = std::thread([=] { memcpy(dst + off, src + off, m); });
+    }
+    for (int i = 0; i < k; i++) th[i].join();
+}
+static void h2d(Slot* c, void* d, const void* h, size_t b) {
+    if (!d) { c->err = 1; return; }
+    if (b < 2 * STAGE_BYTES || getenv("P3GPU_NO_STAGE")) { h2d_direct(c, d, h, b); return; }
+    for (int k = 0; k < 2; k++) {
+        if (!c->stage[k]) {
+            if (cudaMallocHost(&c->stage[k], STAGE_BYTES) != cudaSuccess ||
+                cudaEventCreateWithFlags(&c->staged[k], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                c->stage[k] = 0;
+                h2d_direct(c, d, h, b);
+                return;
+            }
+            cudaEventRecord(c->staged[k], c->s);
+        }
+    }
+    int k = 0;
+    for (size_t off = 0; off < b && !c->err; off += STAGE_BYTES, k ^= 1) {
+        size_t n = b - off < STAGE_BYTES ? b - off : STAGE_BYTES;
+        if (cudaEventSynchronize(c->staged[k]) != cudaSuccess) { c->err = 1; break; }
+        par_memcpy((char*)c->stage[k], (const char*)h + off, n);
+        if (cudaMemcpyAsync((char*)d + off, c->stage[k], n, cudaMemcpyHostToDevice, c->s) != cudaSuccess) c->err = 1;
+        cudaEventRecord(c->staged[k], c->s);
+    }
 }
 static void d2h(Slot* c, void* h, const void* d, size_t b) {
     if (!d || cudaMemcpyAsync(h, d, b, cudaMemcpyDeviceToHost, c->s) != cudaSuccess) c->err = 1;

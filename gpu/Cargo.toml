@@ -25,6 +25,8 @@ pq-blake2s-hash = { path = "../blake2s-hash" }
 
 [dev-dependencies]
 rand = { version = "0.10.1", features = ["std_rng"] }
+# Plonky3 on every core, as provers run it, so the CPU side of examples/throughput is a fair baseline
+p3-maybe-rayon = { version = "0.9.0-rc.2", features = ["parallel"] }
 
 [build-dependencies]
 cc = "1"
