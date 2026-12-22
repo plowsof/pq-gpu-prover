@@ -1445,6 +1445,7 @@ FN void ext_mul(const u32* a, const u32* b, u32* c, u32 w) {
     for (int k = 0; k < QD; k++) c[k] = t[k];
 }
 
+extern "C++" {
 struct QuotientK;
 template <int NB, int NE> DEV void quotient_row(const QuotientK& k, u64 t);
 
@@ -1580,6 +1581,8 @@ static void launch_quotient(Slot* c, const QuotientK& k, u64 n, const u32* code)
         launch(c, k, n);
     }
 }
+
+}  // extern "C++"
 
 // dst[t] = src[bitrev(t, log)], words words a row (bitrev is its own inverse, so this also undoes itself).
 struct BitrevRowsK {
