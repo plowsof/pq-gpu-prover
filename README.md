@@ -87,14 +87,7 @@ built on the card, only 12 MB of inputs cross. For scale, an AMD EPYC 9684X (Zen
 table at 0.84 billion cells/s.
 
 <!-- chart: made by bench/chart.sh -->
-```mermaid
-xychart-beta
-    title "Billion extended cells per second, attempt by attempt (bars: GPU, line: CPU)"
-    x-axis "attempt" [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
-    y-axis "billion cells/s" 0 --> 54
-    bar [0.344,0.332,1.999,2.408,4.744,5.343,6.044,13.772,15.546,15.530,18.896,19.063,15.059,23.281,23.306,35.353,45.492,45.405,46.572]
-    line [0.440,0.448,0.767,0.764,0.770,0.823,0.777,0.719,0.730,0.747,0.730,0.726,0.732,0.745,0.728,0.294,0.297,0.296,0.296]
-```
+![BLAKE2s commit of one table, attempt by attempt: GPU against CPU](docs/attempts.png)
 <!-- end chart -->
 
 ### A whole block proof
@@ -157,15 +150,7 @@ glibc.malloc.hugetlb=1`) for the CPU and the GPU alike ([log](bench/block-scalin
 block is one proof. Above that it is leaves of 40 transfers proved one after another, then folded into one proof
 by a circuit that checks them (the day-proof circuit of monero-pq-regtest). Every proof verified.
 
-```mermaid
-xychart-beta
-    title "Proving time by transfers in the block (bars: GPU hybrid, rising line: CPU, flat line: 120 s block time)"
-    x-axis "transfers in the block (not to scale)" [2, 8, 16, 24, 42, 80, 160]
-    y-axis "seconds" 0 --> 500
-    bar [2.5, 8.0, 15.6, 31.9, 48.2, 126.6, 251.6]
-    line [2.0, 9.3, 23.0, 52.5, 95.7, 235.8, 478.6]
-    line [120, 120, 120, 120, 120, 120, 120]
-```
+![Proving time by block size, CPU against GPU hybrid](docs/block-time.png)
 
 | transfers | proofs | CPU | GPU hybrid | GPU / CPU | peak memory, CPU | peak memory, GPU |
 |---|---|---|---|---|---|---|
@@ -177,16 +162,10 @@ xychart-beta
 | 80 | 2 leaves + fold | 191.3 + 44.5 = 235.8 s | 102.6 + 24.0 = 126.6 s | 1.9 | 238 GiB | 289 GiB |
 | 160 | 4 leaves + fold | 383.0 + 95.6 = 478.6 s | 201.7 + 49.9 = 251.6 s | 1.9 | 238 GiB | 294 GiB |
 
-Peak memory by block size, CPU (the GPU hybrid takes 10 to 20% more host memory where it was read, plus the card's
+Peak memory by block size (the GPU hybrid takes 10 to 20% more host memory where it was read, plus the card's
 24 GB):
 
-```mermaid
-xychart-beta
-    title "Peak memory, CPU, by transfers in the block"
-    x-axis "transfers in the block (not to scale)" [2, 8, 16, 24, 42, 80, 160]
-    y-axis "GiB" 0 --> 300
-    bar [10, 40, 79, 146, 242, 238, 238]
-```
+![Peak memory by block size](docs/block-memory.png)
 
 Memory follows the size of one proof, about 5 to 6 GiB a transfer, and stops growing at 42 transfers: above that
 the block is leaves, and the leaves are proved one after another. So the leaf size sets the machine: 8-transfer
