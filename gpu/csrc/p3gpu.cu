@@ -1543,6 +1543,87 @@ template <int NB, int NE> struct QuotientRun {
     DEV void operator()(u64 t) const { quotient_row<NB, NE>(k, t); }
 };
 
+#ifdef __CUDACC__
+// The same row with its registers in shared memory, word i of thread l at i * QSH_BLOCK + l: arrays indexed at run
+// time live in local memory, which at full occupancy is far more than the L1 cache holds.
+#define QSH_BLOCK 64
+template <int NB, int NE> __global__ void __launch_bounds__(QSH_BLOCK) quotient_sh_kernel(QuotientK k, u64 n) {
+    extern __shared__ u32 qsh[];
+    u64 t = (u64)blockIdx.x * QSH_BLOCK + threadIdx.x;
+    if (t >= n) return;
+    u32* B = qsh + threadIdx.x;
+    u32* E = qsh + NB * QSH_BLOCK + threadIdx.x;
+#define QB(i) B[(unsigned)(i) * QSH_BLOCK]
+#define QE(i, j) E[((unsigned)(i) * QD + (j)) * QSH_BLOCK]
+    u32 acc[QD];
+    for (int j = 0; j < QD; j++) acc[j] = 0;
+    u64 r = k.tbr ? bitrev(t, k.log_rows) : t;
+    u64 rn = k.src((r + k.next) % k.wrap);
+    u64 rc = k.src(r);
+    for (u64 i = 0; i < k.n_ins; i++) {
+        const u32* in = k.code + 4 * i;
+        u32 o = in[0], d = in[1], x = in[2], y = in[3];
+        u32 a[QD], b[QD], c[QD];
+        switch (o) {
+        case B_MAIN: QB(d) = k.main[(y ? rn : rc) * k.mw + x]; break;
+        case B_PREP: QB(d) = k.prep[(y ? rn : rc) * k.pw + x]; break;
+        case B_CONST: QB(d) = k.bconst[x]; break;
+        case B_FIRST: QB(d) = k.sel[0][t]; break;
+        case B_LAST: QB(d) = k.sel[1][t]; break;
+        case B_TRANS: QB(d) = k.sel[2][t]; break;
+        case B_ADD: QB(d) = madd(QB(x), QB(y)); break;
+        case B_SUB: QB(d) = msub(QB(x), QB(y)); break;
+        case B_MUL: QB(d) = mmul(QB(x), QB(y)); break;
+        case B_NEG: QB(d) = msub(0, QB(x)); break;
+        case E_PERM: {
+            u64 row = k.src((y ? r + k.next : r) % k.permh) * k.permw + (u64)x * QD;
+            for (int j = 0; j < QD; j++) QE(d, j) = k.perm[row + j];
+            break;
+        }
+        case E_CONST: for (int j = 0; j < QD; j++) QE(d, j) = k.econst[(u64)x * QD + j]; break;
+        case E_FROM_B: {
+            u32 v = QB(x);
+            QE(d, 0) = v;
+            for (int j = 1; j < QD; j++) QE(d, j) = 0;
+            break;
+        }
+        case E_ADD: for (int j = 0; j < QD; j++) QE(d, j) = madd(QE(x, j), QE(y, j)); break;
+        case E_SUB: for (int j = 0; j < QD; j++) QE(d, j) = msub(QE(x, j), QE(y, j)); break;
+        case E_MUL:
+            for (int j = 0; j < QD; j++) { a[j] = QE(x, j); b[j] = QE(y, j); }
+            ext_mul(a, b, c, k.w);
+            for (int j = 0; j < QD; j++) QE(d, j) = c[j];
+            break;
+        case E_NEG: for (int j = 0; j < QD; j++) QE(d, j) = msub(0, QE(x, j)); break;
+        case B_ACC: {
+            u32 v = QB(x);
+            for (int j = 0; j < QD; j++) acc[j] = madd(acc[j], mmul(k.econst[(u64)y * QD + j], v));
+            break;
+        }
+        case E_ACC: {
+            for (int j = 0; j < QD; j++) a[j] = QE(x, j);
+            ext_mul(k.econst + (u64)y * QD, a, c, k.w);
+            for (int j = 0; j < QD; j++) acc[j] = madd(acc[j], c[j]);
+            break;
+        }
+        }
+    }
+#undef QB
+#undef QE
+    u32 inv = k.sel[3][t];
+    if (k.add_out) {
+        for (int j = 0; j < QD; j++) k.out[t * QD + j] = madd(k.out[t * QD + j], mmul(acc[j], inv));
+    } else {
+        for (int j = 0; j < QD; j++) k.out[t * QD + j] = mmul(acc[j], inv);
+    }
+}
+template <int NB, int NE> static void launch_quotient_sh(Slot* c, const QuotientK& k, u64 n) {
+    size_t sh = (size_t)(NB + NE * QD) * QSH_BLOCK * 4;
+    quotient_sh_kernel<NB, NE><<<(unsigned)((n + QSH_BLOCK - 1) / QSH_BLOCK), QSH_BLOCK, sh, c->s>>>(k, n);
+    if (cudaGetLastError() != cudaSuccess) c->err = 1;
+}
+#endif
+
 // The registers a program uses: one more than the highest index of each file.
 static void q_regs(const u32* code, u64 n_ins, unsigned* nb, unsigned* ne) {
     unsigned b = 0, e = 0;
@@ -1573,6 +1654,18 @@ static void q_regs(const u32* code, u64 n_ins, unsigned* nb, unsigned* ne) {
 static void launch_quotient(Slot* c, const QuotientK& k, u64 n, const u32* code) {
     unsigned nb, ne;
     q_regs(code, k.n_ins, &nb, &ne);
+#ifdef __CUDACC__
+    // P3GPU_QUOTIENT_SHARED=1: registers in shared memory
+    static const bool shared = getenv("P3GPU_QUOTIENT_SHARED") && atoi(getenv("P3GPU_QUOTIENT_SHARED")) != 0;
+    if (shared && nb <= 24 && ne <= 12) {
+        launch_quotient_sh<24, 12>(c, k, n);
+        return;
+    }
+    if (shared && nb <= 32 && ne <= 16) {
+        launch_quotient_sh<32, 16>(c, k, n);
+        return;
+    }
+#endif
     if (nb <= 32 && ne <= 16) {
         QuotientRun<32, 16> q = {k};
         launch(c, q, n);
