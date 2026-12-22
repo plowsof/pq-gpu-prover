@@ -201,6 +201,13 @@ What to cut next, for time: at 225 W the card spends 9.55 s of the 10.5 s quotie
 6.7 s of it rebuilding columns, and the CPU's part takes 5.5 s beside it. Faster slices (table and extension) shorten
 the main commit, the quotient and the opened rows together.
 
+**When it applies.** The table must be alone at the greatest height of its commitment: tables of one height are hashed
+together, row by row, in the leaves. Packing 28 arithmetic operations a row keeps the arithmetic table shorter; at 14
+it is as tall at 2 and 8 transfers (and, from operation counts, at 16 and 24). The prover then copies or makes the
+whole table on the CPU, as without rebuilding. (Before 846e320 it had already put the stand-in in the table's place,
+and the commit stopped the proof: found with `pq-block-aggregate`, checked since with `PQT_ALU_LANES=14
+PQT_GPU=rebuild-check P3GPU_REBUILD_MIN_ROWS=0`.)
+
 ## What it could give (*estimate*)
 
 | | today (*measured*) | with rebuilding (*estimate*) |

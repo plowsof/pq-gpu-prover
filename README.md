@@ -4,8 +4,8 @@ GPU proving for Plonky3 STARKs over KoalaBear with BLAKE2s commitments, for the 
 [FCMP-PQ](https://github.com/plowsof/monero-pq-regtest/blob/master/FCMP-PQ.md). No Poseidon. Every kernel is in
 this repository, under the MIT licence.
 
-A leaf proof checks up to 42 transfer proofs. A fold proof checks up to 4 leaf proofs. A block ends as one proof of
-about 5 MB, checked in 30 to 45 ms.
+A leaf proof checks a batch of transfer proofs. A fold proof checks the leaf proofs. A block ends as one proof of about
+5 MB, checked in 30 to 45 ms.
 
 ![160 transfers go into 4 leaf proofs of 40, the 4 leaves into one fold, which gives one block proof](docs/block-tree.png)
 
@@ -34,10 +34,12 @@ transfers. Proving only. Every proof verified. How the numbers got here: [docs/h
 - Peak host memory stops growing at one leaf: 79 GiB, a third of the CPU's.
 - The power limit costs time: before the host lowered it, the previous version took 29.1 s and 29.8 s at 42
   transfers.
-- One proof holds at most 42 transfers: the BLAKE2s table is then 2^23 rows, extended to 2^24, KoalaBear's largest
-  evaluation domain. Above that: leaves of 40, proved one after another, then one fold.
-- One fold holds at most 4 leaves of 40: 499,504 compressions for 4. Bigger blocks need a second level of folds
-  (not built).
+- One proof holds up to 71 transfers: past that the BLAKE2s table outgrows 2^23 rows, the most KoalaBear allows at
+  blowup 2. 42 is the most timed here. The bigger blocks are leaves of 40, proved one after another, then one fold.
+- The biggest fold run so far checks 4 leaves of 40 (499,504 compressions; a 2^23-row table holds 838,860).
+- The circuit packs 28 arithmetic operations a row here. The card rebuilds the BLAKE2s table only while no other table
+  is as tall; at 14 a row, the packing `pq-block-aggregate` uses, the arithmetic table is as tall at 2 and 8
+  transfers (and, from operation counts, at 16 and 24), and the BLAKE2s table is then built whole on the CPU.
 - Preparing the prover is paid once for each leaf size (43 s at 42 transfers). The first proof on a new machine also
   compiles the quotient's programs (87 to 90 s), then keeps them on disk (`P3GPU_JIT_CACHE`).
 
