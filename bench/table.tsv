@@ -1,3 +1,7 @@
 date_utc	commit	attempt	kept	gpu	cpu	log_rows	width	blowup	cpu_gcells_s	gpu_gcells_s	roots_equal	note
 2026-12-22T03:21:32Z	091700f+dirty	table built on the card from the 112-byte compression inputs	yes	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.758		no	from inputs
 2026-12-22T03:24:12Z	091700f+dirty	table built on the card from the 112-byte inputs, extended in place in one buffer	yes	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.719	13.772	yes	from inputs
+2026-12-22T03:32:00Z	9344b55+dirty	NTT tiles: 8 columns, 512 threads a block (swept 4/8/16 columns, 256-1024 threads)	yes	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.730	15.546	yes	from inputs
+2026-12-22T03:34:26Z	9344b55+dirty	leaf hash: 16-byte vector loads, unrolled BLAKE2s schedule (block in registers); no gain	no	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.747	15.530	yes	from inputs
+2026-12-22T03:37:17Z	9344b55+dirty	leaf hash: 128 rows a block staged through shared memory with coalesced loads (tree 0.067 to 0.019 s)	yes	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.730	18.896	yes	from inputs
+2026-12-22T03:40:42Z	9344b55+dirty	NTT: each tile's twiddles read once into shared memory; no gain (L1 was catching them)	no	NVIDIA GeForce RTX 4090	AMD EPYC 7B13 64-Core Processor	20	1968	2	0.726	19.063	yes	from inputs

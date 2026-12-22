@@ -48,6 +48,14 @@ circuit's BLAKE2s table) at blowup 2, 4.13 billion cells. RTX 4090 against the s
 | NTT: 10 stages per pass in shared memory (2 passes, was 5) | commit | 5.343 | 0.823 | 6.5 |
 | NTT: shifts for index math, twist folded into the forward NTT | commit | 6.044 | 0.777 | 7.8 |
 | table built on the card from its inputs, extended in place | from inputs | 13.772 | 0.719 | 19.2 |
+| NTT tiles: 8 columns, 512 threads a block (swept) | from inputs | 15.546 | 0.730 | 21.3 |
+| leaf hash: 16-byte loads, unrolled schedule (no gain) | from inputs | 15.530 | 0.747 | 20.8 |
+| leaf hash: rows staged through shared memory, coalesced | from inputs | 18.896 | 0.730 | 25.9 |
+| NTT: tile twiddles in shared memory (no gain) | from inputs | 19.063 | 0.726 | 26.3 |
+
+Where the 0.216 s of the last attempt goes: building the table 0.009 s, inverse NTT 0.052 s, forward NTT 0.136 s
+(each pass at about 650 GB/s, some 70% of the card's memory bandwidth, plus one in-place permutation because table
+and extension must share 24 GB), Merkle tree 0.019 s.
 
 With the table in host memory, copying it over PCIe (8.25 GB, about 0.42 s) caps the GPU near 12 billion cells/s;
 built on the card, only 12 MB of inputs cross. For scale, an AMD EPYC 9684X (Zen 4, 32 cores) commits the same
@@ -57,10 +65,10 @@ table at 0.84 billion cells/s.
 ```mermaid
 xychart-beta
     title "Billion extended cells per second, attempt by attempt (bars: GPU, line: CPU)"
-    x-axis "attempt" [1,2,3,4,5,6,7,8]
-    y-axis "billion cells/s" 0 --> 16
-    bar [0.344,0.332,1.999,2.408,4.744,5.343,6.044,13.772]
-    line [0.440,0.448,0.767,0.764,0.770,0.823,0.777,0.719]
+    x-axis "attempt" [1,2,3,4,5,6,7,8,9,10,11,12]
+    y-axis "billion cells/s" 0 --> 22
+    bar [0.344,0.332,1.999,2.408,4.744,5.343,6.044,13.772,15.546,15.530,18.896,19.063]
+    line [0.440,0.448,0.767,0.764,0.770,0.823,0.777,0.719,0.730,0.747,0.730,0.726]
 ```
 <!-- end chart -->
 

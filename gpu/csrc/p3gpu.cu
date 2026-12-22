@@ -309,8 +309,18 @@ DEV void b2_compress(u32* h, const u32* m, u64 t, bool last) {
     v[12] ^= (u32)t;
     v[13] ^= (u32)(t >> 32);
     if (last) v[14] = ~v[14];
+    // The schedule as compile-time constants: with the loop unrolled the block stays in registers.
+    constexpr unsigned char S[10][16] = {
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
+        {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4}, {7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8},
+        {9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13}, {2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9},
+        {12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11}, {13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10},
+        {6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5}, {10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0}};
+#ifdef __CUDACC__
+#pragma unroll
+#endif
     for (int r = 0; r < 10; r++) {
-        const unsigned char* s = B2_SIGMA[r];
+        const unsigned char* s = S[r];
         B2G(0, 4, 8, 12, m[s[0]], m[s[1]]);
         B2G(1, 5, 9, 13, m[s[2]], m[s[3]]);
         B2G(2, 6, 10, 14, m[s[4]], m[s[5]]);
@@ -370,11 +380,89 @@ DEV void compress2(const u32* a, const u32* b, u32* out) {
     for (int j = 0; j < TD; j++) out[j] = h[j];
 }
 
+// hash_row for a row in one part whose width is a multiple of 4 words, 16-byte aligned: the row read 64 bytes
+// at a time with vector loads into registers.
+DEV void hash_row_one(const u32* row, u64 width, u32* digest) {
+    u32 h[8], blk[16];
+    b2_init(h);
+    u64 full = width / 16, rest = width % 16;
+    for (u64 b = 0; b < full; b++) {
+#ifdef __CUDACC__
+        const uint4* p = (const uint4*)(row + 16 * b);
+        uint4 q0 = p[0], q1 = p[1], q2 = p[2], q3 = p[3];
+        blk[0] = q0.x; blk[1] = q0.y; blk[2] = q0.z; blk[3] = q0.w;
+        blk[4] = q1.x; blk[5] = q1.y; blk[6] = q1.z; blk[7] = q1.w;
+        blk[8] = q2.x; blk[9] = q2.y; blk[10] = q2.z; blk[11] = q2.w;
+        blk[12] = q3.x; blk[13] = q3.y; blk[14] = q3.z; blk[15] = q3.w;
+#else
+        for (int k = 0; k < 16; k++) blk[k] = row[16 * b + k];
+#endif
+        bool last = rest == 0 && b + 1 == full;
+        b2_compress(h, blk, (16 * b + 16) * 4, last);
+    }
+    if (rest || full == 0) {
+        for (int k = 0; k < 16; k++) blk[k] = (u64)k < rest ? row[16 * full + k] : 0;
+        b2_compress(h, blk, width * 4, true);
+    }
+    for (int j = 0; j < TD; j++) digest[j] = h[j];
+}
+
+#ifdef __CUDACC__
+// Leaves of one part (width a multiple of 4 words, 16-byte aligned), LEAF_ROWS rows a block: the block copies
+// LEAF_CHUNK words of each of its rows into shared memory with coalesced 16-byte loads (a whole warp on one row's
+// contiguous bytes), then each thread absorbs its row's piece. Rows read one by one scatter small reads all over
+// device memory instead.
+#define LEAF_ROWS 128
+#define LEAF_CHUNK 64
+__global__ void leaf_staged_kernel(const u32* m, u64 width, u64 rows, u32* out) {
+    __shared__ u32 tile[LEAF_ROWS][LEAF_CHUNK + 1];
+    u64 r0 = (u64)blockIdx.x * LEAF_ROWS;
+    u64 r = r0 + threadIdx.x;
+    u32 h[8], blk[16];
+    b2_init(h);
+    const u32 per_row = LEAF_CHUNK / 4;  // 16-byte pieces of a row's chunk
+    for (u64 off = 0; off < width; off += LEAF_CHUNK) {
+        u64 cw = width - off < LEAF_CHUNK ? width - off : LEAF_CHUNK;  // a multiple of 4
+        u32 pieces = (u32)(cw / 4);
+        __syncthreads();
+        for (u32 e = threadIdx.x; e < LEAF_ROWS * per_row; e += LEAF_ROWS) {
+            u32 lr = e / per_row, pc = e % per_row;
+            if (pc < pieces && r0 + lr < rows) {
+                uint4 q = *(const uint4*)(m + (r0 + lr) * width + off + 4 * pc);
+                u32* t = &tile[lr][4 * pc];
+                t[0] = q.x; t[1] = q.y; t[2] = q.z; t[3] = q.w;
+            }
+        }
+        __syncthreads();
+        if (r < rows) {
+            for (u64 b = 0; b < cw; b += 16) {
+                u64 n = cw - b < 16 ? cw - b : 16;
+#pragma unroll
+                for (int k = 0; k < 16; k++) blk[k] = (u64)k < n ? tile[threadIdx.x][b + k] : 0;
+                u64 done = off + b + n;
+                b2_compress(h, blk, done * 4, done == width);
+            }
+        }
+    }
+    if (r < rows) {
+        if (width == 0) {
+            for (int k = 0; k < 16; k++) blk[k] = 0;
+            b2_compress(h, blk, 0, true);
+        }
+        for (int j = 0; j < TD; j++) out[r * TD + j] = h[j];
+    }
+}
+#endif
+
 struct LeafK {
     const PartRef* parts;
     u32 n_parts;
     u32* out;
-    DEV void operator()(u64 r) const { hash_row(parts, n_parts, r, out + r * TD); }
+    int one;  // a single part fit for hash_row_one
+    DEV void operator()(u64 r) const {
+        if (one) hash_row_one(parts[0].ptr + r * parts[0].width, parts[0].width, out + r * TD);
+        else hash_row(parts, n_parts, r, out + r * TD);
+    }
 };
 
 // A layer above the leaves, arity 2: compress two children, then any injected row.
@@ -544,7 +632,12 @@ static const u32* powers(Slot* c, u64 n, u32 base, u32 one) {
 // rows (at stride s) is done on its own, NTT_TILE columns at a time. Each NTT then reads and writes its data
 // ceil(log n / NTT_LOG) times instead of once per three stages.
 #define NTT_LOG 10
+#ifndef NTT_TILE
 #define NTT_TILE 8
+#endif
+#ifndef NTT_THREADS
+#define NTT_THREADS 512
+#endif
 // With tw_src set, the first pass also does the twist (TwistK below) as it loads: row r of the output, in block
 // j = r >> log_h at i = r mod h, is src row bitrev(i) times shift^i g_big^(bitrev(j) i) / h.
 struct TwistSrc {
@@ -558,6 +651,8 @@ __global__ void dif_pass_kernel(u32* x, const u32* tw, unsigned log_n, u64 w, un
                                 unsigned col_groups, TwistSrc src, u64 g0) {
     extern __shared__ u32 t[];
     unsigned log_s = log_top - (k - 1);
+    // the 2^k - 1 twiddles this tile's stages use, stage llm's at twl[2^llm - 1 + kl], read once
+    u32* twl = t + (NTT_TILE << k);
     u32 rows = 1u << k;
     u32 gl = blockIdx.x / col_groups;
     u64 c0 = (u64)(blockIdx.x - gl * col_groups) * NTT_TILE;
@@ -565,6 +660,11 @@ __global__ void dif_pass_kernel(u32* x, const u32* tw, unsigned log_n, u64 w, un
     u32 cols = w - c0 < NTT_TILE ? (u32)(w - c0) : NTT_TILE;
     u64 lo = g & ((1u << log_s) - 1);
     u64 base = ((u64)(g >> log_s) << (log_top + 1)) + lo;
+    for (u32 e = threadIdx.x; e + 1 < (1u << k); e += blockDim.x) {
+        unsigned llm = 31 - __clz(e + 1);
+        u32 kl = e + 1 - (1u << llm);
+        twl[e] = tw[(((u64)kl << log_s) + lo) << (log_n - 1 - llm - log_s)];
+    }
     for (u32 e = threadIdx.x; e < rows * NTT_TILE; e += blockDim.x) {
         u32 l = e / NTT_TILE, cc = e % NTT_TILE;
         if (cc >= cols) continue;
@@ -582,11 +682,11 @@ __global__ void dif_pass_kernel(u32* x, const u32* tw, unsigned log_n, u64 w, un
     __syncthreads();
     for (unsigned llm = k; llm-- > 0;) {
         u32 lm = 1u << llm;
-        unsigned log_stride = log_n - 1 - llm - log_s;
+        const u32* tws = twl + (lm - 1);
         for (u32 e = threadIdx.x; e < (rows / 2) * NTT_TILE; e += blockDim.x) {
             u32 b = e / NTT_TILE, cc = e % NTT_TILE;
             u32 kl = b & (lm - 1), i0 = ((b >> llm) << (llm + 1)) + kl, i1 = i0 + lm;
-            u32 f = tw[(((u64)kl << log_s) + lo) << log_stride];
+            u32 f = tws[kl];
             u32 a = t[i0 * NTT_TILE + cc], bb = t[i1 * NTT_TILE + cc];
             t[i0 * NTT_TILE + cc] = madd(a, bb);
             t[i1 * NTT_TILE + cc] = mmul(msub(a, bb), f);
@@ -617,10 +717,24 @@ static void ntt_dif_from_src(Slot* c, u32* d, u64 n, u64 w, const u32* dtw, u64 
         u64 groups = block == ~0ull ? n >> k : (2 * m_start) >> k;
         u64 g0 = block == ~0ull ? 0 : block * groups;
         u64 blocks = groups * col_groups;
-        unsigned threads = k >= 8 ? 256 : (1u << k) * NTT_TILE / 2;
-        dif_pass_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * NTT_TILE, c->s>>>(d, dtw, log_n, w, log_top,
+        unsigned threads = (1u << k) * NTT_TILE / 2 < NTT_THREADS ? (1u << k) * NTT_TILE / 2 : NTT_THREADS;
+        static bool attr = false;
+        if (!attr) {
+            cudaFuncSetAttribute(dif_pass_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (4 << NTT_LOG) * (NTT_TILE + 1));
+            attr = true;
+        }
+        dif_pass_kernel<<<(unsigned)blocks, threads, (size_t)(4u << k) * (NTT_TILE + 1), c->s>>>(d, dtw, log_n, w, log_top,
                                                                                              k, col_groups, src, g0);
         if (cudaGetLastError() != cudaSuccess) c->err = 1;
+        static const int prof = getenv("P3GPU_PROFILE_PASSES") != 0;
+        if (prof) {
+            double t0 = now_s();
+            dsync(c);
+            fprintf(stderr, "  pass: %u stages, stride 2^%u rows, %s, %llu rows x %llu: %.4f s\n", k, log_top - (k - 1),
+                    src.x ? "loading through the twist" : "in place", (unsigned long long)(blocks / col_groups) << k,
+                    (unsigned long long)w, now_s() - t0);
+        }
         src.x = 0;
         log_top -= k;
         stages -= k;
@@ -816,8 +930,17 @@ int p3g_tree(u32 si, const PartRef* parts, const u32* first, const u32* count, c
         dzero(c, layers[l], padded[l] * TD * 4);
         if (c->err) break;
         if (l == 0) {
-            LeafK k = {dparts + first[0], count[0], layers[0]};
-            launch(c, k, computed[0]);
+            int one = count[0] == 1 && parts[first[0]].width % 4 == 0 && ((uintptr_t)parts[first[0]].ptr & 15) == 0 &&
+                      !getenv("P3GPU_OLD_LEAF");
+            LeafK k = {dparts + first[0], count[0], layers[0], one};
+#ifdef __CUDACC__
+            if (one && !getenv("P3GPU_UNSTAGED_LEAF")) {
+                leaf_staged_kernel<<<(unsigned)((computed[0] + LEAF_ROWS - 1) / LEAF_ROWS), LEAF_ROWS, 0, c->s>>>(
+                    parts[first[0]].ptr, parts[first[0]].width, computed[0], layers[0]);
+                if (cudaGetLastError() != cudaSuccess) c->err = 1;
+            } else
+#endif
+                launch(c, k, computed[0]);
         } else {
             NodeK k = {layers[l - 1], layers[l], dparts + first[l], count[l], inj_height[l]};
             launch(c, k, computed[l]);
@@ -826,6 +949,7 @@ int p3g_tree(u32 si, const PartRef* parts, const u32* first, const u32* count, c
     dsync(c);
     double t2 = now_s();
     c->t[4] += t2 - t1;
+    if (getenv("P3GPU_PROFILE")) fprintf(stderr, "p3gpu tree: %u layers, %.3f s\n", n_layers, t2 - t1);
     u64 total = 0;
     for (u32 l = 0; l < n_layers; l++)
         if (!keep || padded[l] <= top) total += padded[l] * TD;
@@ -1470,6 +1594,11 @@ int p3g_blake2s_table(u32 si, const u32* inputs, u64 n_ops, u64 height, unsigned
         }
     }
 #endif
+    if (getenv("P3GPU_PROFILE")) {
+        double t0 = now_s();
+        dsync(c);
+        fprintf(stderr, "p3gpu blake2s table: %llu rows, waited %.3f s at the end\n", (unsigned long long)rows, now_s() - t0);
+    }
     if (out && !c->err) d2h(c, out, d, height * B2_WIDTH * 4);
     dsync(c);
     if (c->err || out) {

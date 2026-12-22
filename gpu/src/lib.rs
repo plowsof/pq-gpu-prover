@@ -1028,6 +1028,8 @@ pub fn blake2s_table(inputs: &[[u32; 28]], height: usize) -> Option<Vec<F>> {
 /// the 112-byte inputs cross PCIe, then the extension and the tree run there.
 pub fn blake2s_table_commit(inputs: &[[u32; 28]], height: usize, log_blowup: usize) -> Option<[u8; 32]> {
     init();
+    let prof = std::env::var_os("P3GPU_PROFILE").is_some();
+    let t_start = std::time::Instant::now();
     assert!(height.is_power_of_two());
     let g = SlotGuard::take();
     let one = word(F::ONE);
@@ -1085,5 +1087,8 @@ pub fn blake2s_table_commit(inputs: &[[u32; 28]], height: usize, log_blowup: usi
         }
     }
     unsafe { p3g_free(g.0, dev) };
+    if prof {
+        eprintln!("p3gpu table commit: {:.3} s in all", t_start.elapsed().as_secs_f64());
+    }
     root
 }
