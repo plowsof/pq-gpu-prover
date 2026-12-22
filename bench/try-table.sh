@@ -10,7 +10,7 @@ read -r host port <<<"$(echo "${PQGPU_BOX:?set PQGPU_BOX}" | sed 's/ -p / /')"
 ctl=/tmp/claude-1000/s/pqgpu-ssh-%r@%h:%p
 ssh_opts=(-i ~/.ssh/id_ed25519_vast -o StrictHostKeyChecking=no -o ControlMaster=auto -o ControlPath="$ctl" -o ControlPersist=30m -p "$port")
 rsync -rlt --delete --exclude target --exclude .git -e "ssh ${ssh_opts[*]}" ./ "$host:/root/pq-gpu-prover/"
-out=$(ssh "${ssh_opts[@]}" "$host" "cd /root/pq-gpu-prover && . /root/.cargo/env && export PATH=/usr/local/cuda/bin:\$PATH CUDA_ARCH=89 RAYON_NUM_THREADS=\${PQGPU_THREADS:-\$(nproc)} \
+out=$(ssh "${ssh_opts[@]}" "$host" "cd /root/pq-gpu-prover && . /root/.cargo/env && export PATH=/usr/local/cuda/bin:\$PATH CUDA_ARCH=${PQGPU_ARCH:-89} RAYON_NUM_THREADS=\${PQGPU_THREADS:-\$(nproc)} \
   && cargo build -q --release --features cuda --example table 2>&1 | grep -E '^error' -A5 | head -20; \
   ./target/release/examples/table $rows $blowup 3 2>&1; \
   echo \"gpu model: \$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)\"; echo \"cpu model: \$(lscpu | sed -n 's/^Model name: *//p' | head -1)\"")
