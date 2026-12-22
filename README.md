@@ -13,14 +13,15 @@ proof verifies like any other. `gpu/tests/match_cpu.rs` checks that for every st
 
 | step | code | status |
 |---|---|---|
-| coset low-degree extension of every table | `gpu/csrc/p3gpu.cu` (`p3g_lde`) | equal to Plonky3 |
+| coset low-degree extension of every table | `gpu/csrc/p3gpu.cu` (`p3g_lde`, `p3g_lde_cols`) | equal to Plonky3 |
+| tables bigger than the card, in column slices, their Merkle leaves absorbed on the card | `p3g_lde_cols`, `p3g_absorb` | equal to Plonky3 |
 | BLAKE2s Merkle trees, tables of several heights in one tree | `p3g_tree` | equal to Plonky3 |
 | extensions kept on the card from commit to opening | `enable_resident` | equal to Plonky3 (BLAKE2s commit) |
-| constraints (the quotient), compiled to a program run per row | `p3g_quotient` | from the Poseidon2 version, being checked on the BLAKE2s tables |
+| constraints (the quotient), compiled to a program run per row | `p3g_quotient` | equal to Plonky3 on the block circuit's tables (`PQT_GPU=check`); tables bigger than the card stay on the CPU |
 | openings and the FRI reduction | `p3g_bary`, `p3g_reduce` | from the Poseidon2 version, being checked |
 
-Next: traces built on the card, tables streamed in column blocks so tables larger than the card fit, one block's
-chunks spread over several GPUs.
+Next: traces built on the card, the quotient and openings of tables bigger than the card, one block's chunks spread
+over several GPUs.
 
 ## Benchmarks
 
@@ -93,6 +94,57 @@ xychart-beta
     line [0.440,0.448,0.767,0.764,0.770,0.823,0.777,0.719,0.730,0.747,0.730,0.726,0.732,0.745,0.728,0.294,0.297,0.296,0.296]
 ```
 <!-- end chart -->
+
+### A whole block proof
+
+The block of FCMP-PQ's CPU benchmarks (bench/roles.sh in monero-pq-regtest): 42 transfer proofs checked in one
+recursion circuit, whose run is proved with BLAKE2s at blowup 2. Its biggest table, the BLAKE2s compressions, is
+2^23 rows by 1968 columns: 66 GB, 132 GB extended. CPU and GPU on one rented box, the same build, 22 December 2026:
+NVIDIA RTX 5080 (16 GB, PCIe 4.0 x16), AMD EPYC 7443 (24 cores, 48 threads), 503 GB of RAM
+([log](https://github.com/plowsof/monero-pq-regtest/blob/master/bench/results/block-gpu-5080.txt)).
+
+| | CPU: Plonky3, 48 threads | GPU: pq-gpu-prover |
+|---|---|---|
+| **proving** | **136.6 s**, 136.3 s (two runs) | **70.0 s** |
+| preparing the prover (once for each circuit shape) | 67.9 s | 68.2 s |
+| proof | 4,980,667 B, checked in 34 ms | 4,977,819 B, checked in 31 ms |
+| peak host memory | 253 GB | 299 GB |
+| day proof: 2 block proofs folded | 41.4 s | 23.4 s |
+| day proof: 8 block proofs folded | 113.1 s | 59.4 s |
+
+Proofs differ by a few KB from run to run (salts and grinding); each one verifies, and a changed statement is
+refused. On the box of the CPU benchmarks (also an EPYC 7443) the same block proved in 156.5 s.
+
+The card holds 16 GB and the BLAKE2s table is 66 GB, so it goes through in column slices of 32: each slice is
+gathered from the host table into a 64 MB page-locked stage buffer while the other stage buffer crosses PCIe,
+extended on the card, absorbed into each row's BLAKE2s state there, and scattered back into its columns. Two slots
+take alternate slices, so one slice's extension comes back while the next one goes in. The tree that commits the
+table takes the finished row states as its leaves: nothing is uploaded again. The table takes 13.7 s this way.
+Host memory still holds the trace and its extension, because
+the quotient and the openings read every row of it.
+
+Where the GPU proof's time goes (Plonky3's timers, a run before the last two changes, 71.0 s):
+
+| step | seconds | on |
+|---|---|---|
+| commit the traces: extensions and Merkle trees | 23.4 | GPU, limited by PCIe and host copies |
+| constraints (quotients) of the two biggest tables | 13.0 | CPU: their traces on the quotient domain are 132 and 15 GB |
+| openings and the FRI reduction | 12.0 | CPU, reading every row of the extensions |
+| traces of the circuit's tables built, then copied | 5.3 + 2.7 | CPU |
+| permutation traces and their commitment | 9.1 | CPU, then GPU |
+| quotient commitment | 2.0 | GPU |
+
+How the 70 s came about, the same block on the same box each time:
+
+| attempt | proving |
+|---|---|
+| CPU | 136.6 s |
+| GPU, slices one after another through the slot's page-locked buffer | 97.5 s |
+| gather, card and scatter on three threads | 80.5 s |
+| the quotients of the big tables on the card in pieces of rows | 104.0 s: slower, now opt-in (`P3GPU_QUOTIENT_ROWS=1`) |
+| copies through two stage buffers into place, no whole-matrix page-locked buffer | 74.5 s |
+| two slots on alternate slices | 71.6 s |
+| free device memory read only for big matrices | 70.0 s |
 
 ### Against other GPU libraries
 
