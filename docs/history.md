@@ -116,6 +116,12 @@ Then, on another box of the same type (slower: the last row above took 29.8 s th
 | change | proved in | peak host memory |
 |---|---|---|
 | the circuit hands over the table's 16 bus columns, not the whole table | 29.1 s, 29.8 s | 137.7 GB |
+| the arithmetic table's matrices read in place for its quotient, not copied twice | 32.3 s, 32.5 s (card at 225 W) | 84.7 GB |
+
+The host lowered the card's power limit to 225 W (default 350 W) between the last two rows, so their times do not
+compare. By step: hashing the BLAKE2s table's leaves, which only the card does, went from 3.0 s to 4.1 s, and that
+table's quotient from 8.5 s to 10.5 s; the arithmetic table's quotient, which the last change is about, went from 9.6 s
+to 5.5 s on the CPU.
 
 ## Block sizes with the hybrid
 
@@ -132,6 +138,22 @@ extensions in host memory.
 | 42 | 1 | 95.71 s | 48.23 s | 2.0 | 242 GiB | not read |
 | 80 | 2 leaves + fold | 191.3 + 44.5 = 235.8 s | 102.6 + 24.0 = 126.6 s | 1.9 | 238 GiB | 289 GiB |
 | 160 | 4 leaves + fold | 383.0 + 95.6 = 478.6 s | 201.7 + 49.9 = 251.6 s | 1.9 | 238 GiB | 294 GiB |
+
+## Block sizes before the copies were removed
+
+The same as the README's table one version earlier (pq-gpu-prover bce55d3), on the same box, 22 December 2026. The
+power limit fell to 225 W during it: the rows up to 42 transfers and the two leaves of 80 ran before that, the fold of
+80 and all of 160 after. Its log is `bench/block-rebuild-3090.txt` at commit 709f61d.
+
+| transfers | GPU | peak memory |
+|---|---|---|
+| 2 | 3.75 s | 14 GiB |
+| 8 | 7.63 s | 29 GiB |
+| 16 | 14.08 s | 60 GiB |
+| 24 | 22.70 s | 112 GiB |
+| 42 | 29.08 s | 128 GiB |
+| 80 | 59.1 + 18.2 = 77.3 s | 127 GiB |
+| 160 | 127.4 + 31.3 = 158.7 s | 128 GiB |
 
 ## Before this repository
 

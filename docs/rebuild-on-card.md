@@ -1,7 +1,7 @@
 # Plan: rebuild the BLAKE2s table on the card instead of storing it
 
-Status: steps 1 to 3 done (see Results so far). Numbers marked *measured* come from the logs named; numbers marked *estimate* are worked
-out from them and have not been run.
+Status: steps 1 to 6 done (see Results so far). Numbers marked *measured* come from the logs named; numbers marked
+*estimate* are worked out from them and have not been run.
 
 ## Why
 
@@ -188,6 +188,19 @@ until the proof ends. The quotient step is what to cut next: the arithmetic tabl
 the 6 tables' quotients are counted on the card), which first copies its three extended matrices, 29.4 GB, twice. The
 process's memory map shows both copies: one gone after a second, one kept.
 
+**Step 6, done (22 December 2026).** Those copies are gone: the prover reads the matrices the hooks already hold in
+host memory, and does not lay a quotient out for the card when the card's program has too few registers for it (the
+arithmetic table's needs 58 extension registers, the card's has 48). 42-transfer leaf, *measured*: 84.7 GB at the peak,
+was 137.7 GB; the arithmetic table's quotient 5.5 s on the CPU, was 9.6 s. The peak is now at the permutation commit
+(83 GB sampled); the quotient step adds nothing to it. The checks of step 5 pass again.
+
+Every block size from 2 to 160 transfers is in the README. The host lowered the card's power limit to 225 W before
+those runs, so their times are not comparable with the ones above.
+
+What to cut next, for time: at 225 W the card spends 9.55 s of the 10.5 s quotient step in the BLAKE2s table's passes,
+6.7 s of it rebuilding columns, and the CPU's part takes 5.5 s beside it. Faster slices (table and extension) shorten
+the main commit, the quotient and the opened rows together.
+
 ## What it could give (*estimate*)
 
 | | today (*measured*) | with rebuilding (*estimate*) |
@@ -196,7 +209,7 @@ process's memory map shows both copies: one gone after a second, one kept.
 | openings | about 11 s | about 2 to 4 s (two passes) |
 | quotient | about 12.6 s | about the same, more with overlap, less with a better constraint compiler |
 | 42-transfer leaf | 51.8 s | about 20 to 30 s (*measured* after step 4: 28.1 s) |
-| host memory per leaf | about 300 GiB | under 170 GiB after step 4 (*measured*: 176 GB), *measured* after step 5: 138 GB |
+| host memory per leaf | about 300 GiB | under 170 GiB after step 4 (*measured*: 176 GB), *measured* after step 5: 138 GB, after step 6: 85 GB |
 
 Lower host memory matters as much as time: leaves would fit far cheaper machines.
 

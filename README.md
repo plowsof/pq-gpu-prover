@@ -11,28 +11,29 @@ about 5 MB, checked in 30 to 45 ms.
 
 ## Results
 
-All measured, 22 December 2026: RTX 3090 (24 GB, PCIe 4.0 x16), AMD EPYC 7443 on 23 threads, huge pages on. CPU:
-Plonky3 on the same machine type. Proving only. Every proof verified. How the numbers got here:
-[docs/history.md](docs/history.md).
+All measured, 22 December 2026: RTX 3090 (24 GB, PCIe 4.0 x16) held to 225 W by its host (default 350 W), AMD EPYC
+7443 on 23 threads, huge pages on. CPU: Plonky3 on another box of the same type; this box's CPU took 99.2 s at 42
+transfers. Proving only. Every proof verified. How the numbers got here: [docs/history.md](docs/history.md).
 
 | transfers | proofs | CPU | GPU | CPU / GPU | peak host memory, CPU | peak host memory, GPU |
 |---|---|---|---|---|---|---|
-| 2 | 1 | 1.97 s | 3.75 s | 0.5 | 10 GiB | 14 GiB |
-| 8 | 1 | 9.29 s | 7.63 s | 1.2 | 40 GiB | 29 GiB |
-| 16 | 1 | 22.96 s | 14.08 s | 1.6 | 79 GiB | 60 GiB |
-| 24 | 1 | 52.47 s | 22.70 s | 2.3 | 146 GiB | 112 GiB |
-| 42 | 1 | 95.71 s | 29.08 s | 3.3 | 242 GiB | 128 GiB |
-| 80 | 2 leaves + fold | 191.3 + 44.5 = 235.8 s | 59.1 + 18.2 = 77.3 s | 3.0 | 238 GiB | 127 GiB |
-| 160 | 4 leaves + fold | 383.0 + 95.6 = 478.6 s | 127.4 + 31.3 = 158.7 s | 3.0 | 238 GiB | 128 GiB |
+| 2 | 1 | 1.97 s | 3.80 s | 0.5 | 10 GiB | 13 GiB |
+| 8 | 1 | 9.29 s | 7.27 s | 1.3 | 40 GiB | 20 GiB |
+| 16 | 1 | 22.96 s | 13.29 s | 1.7 | 79 GiB | 36 GiB |
+| 24 | 1 | 52.47 s | 23.24 s | 2.3 | 146 GiB | 62 GiB |
+| 42 | 1 | 95.71 s | 32.51 s | 2.9 | 242 GiB | 79 GiB |
+| 80 | 2 leaves + fold | 191.3 + 44.5 = 235.8 s | 64.2 + 18.3 = 82.5 s | 2.9 | 238 GiB | 78 GiB |
+| 160 | 4 leaves + fold | 383.0 + 95.6 = 478.6 s | 127.2 + 31.1 = 158.4 s | 3.0 | 238 GiB | 79 GiB |
 
 ![Proving time by block size, CPU against GPU](docs/block-time.png)
 
 ![Peak host memory by block size](docs/block-memory.png)
 
-- One card proves a block of 80 transfers inside Monero's 120 s block time; 160 transfers take 158.7 s.
+- One card proves a block of 80 transfers inside Monero's 120 s block time; 160 transfers take 158.4 s.
 - The card pays from 8 transfers up. A 2-transfer proof is faster on the CPU.
-- Peak host memory stops growing at one leaf. It is set by the quotient step, where the CPU works on
-  copies of the arithmetic table's matrices.
+- Peak host memory stops growing at one leaf: 79 GiB, a third of the CPU's.
+- The power limit costs time: before the host lowered it, the previous version took 29.1 s and 29.8 s at 42
+  transfers.
 - One proof holds at most 42 transfers: the BLAKE2s table is then 2^23 rows, extended to 2^24, KoalaBear's largest
   evaluation domain. Above that: leaves of 40, proved one after another, then one fold.
 - One fold holds at most 4 leaves of 40: 499,504 compressions for 4. Bigger blocks need a second level of folds
@@ -46,17 +47,17 @@ Logs: [GPU](bench/block-rebuild-3090.txt), [CPU](bench/block-scaling-3090.txt).
 
 ### Where a 42-transfer leaf's time goes
 
-29.1 s, by Plonky3's timers:
+32.5 s, by Plonky3's timers:
 
 | step | seconds | on |
 |---|---|---|
-| the circuit's tables built | 1.0 | CPU |
-| main tables committed | 4.7 | GPU (3.0 of it the BLAKE2s table: rebuilt, extended, hashed) |
-| permutation traces | 2.4 | CPU |
-| permutation tables committed | 1.7 | GPU |
-| quotients | 9.6 | side by side: the arithmetic table on the CPU 9.6, the BLAKE2s table on the GPU 8.5 |
-| openings and the FRI reduction | 6.0 | GPU |
-| FRI | 3.1 | GPU (2.7 of it the BLAKE2s table's opened rows, rebuilt) |
+| the circuit's tables built | 0.9 | CPU |
+| main tables committed | 6.0 | GPU (4.1 of it the BLAKE2s table: rebuilt, extended, hashed) |
+| permutation traces | 2.3 | CPU |
+| permutation tables committed | 1.8 | GPU |
+| quotients | 10.5 | side by side: the BLAKE2s table on the GPU 10.5, the arithmetic table on the CPU 5.5 |
+| openings and the FRI reduction | 6.1 | GPU |
+| FRI | 4.2 | GPU (3.8 of it the BLAKE2s table's opened rows, rebuilt) |
 
 ### One table
 

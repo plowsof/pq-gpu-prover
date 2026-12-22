@@ -12,9 +12,11 @@ plt.rcParams.update({"font.size": 11, "axes.edgecolor": "#bbbbbb", "axes.labelco
 
 
 def read(path):
-    """{transfers: (leaf seconds, fold seconds, peak GiB)} from a log of runs, each opened by its === line."""
+    """{transfers: (leaf seconds, fold seconds, peak GiB)} of the GPU runs in a log, each opened by its === line."""
     runs = {}
     for part in open(path).read().split("\n=== ")[1:]:
+        if "Plonky3 on the CPU" in part.split("\n")[0]:
+            continue
         gib = re.search(r"Maximum resident set size \(kbytes\): (\d+)", part)
         gib = int(gib.group(1)) / 2**20 if gib else None
         one = re.search(r"outer proof \(blake2s, (\d+) transfers\).*?proved in ([\d.]+)s", part)
@@ -32,7 +34,7 @@ cpu = {2: ([1.97], 0.0, 10.0), 8: ([9.29], 0.0, 39.6), 16: ([22.96], 0.0, 78.8),
        42: ([95.71], 0.0, 241.6), 80: ([95.54, 95.78], 44.48, 238.2),
        160: ([94.82, 96.31, 95.70, 96.16], 95.60, 238.4)}
 gpu = read(os.path.join(here, "block-rebuild-3090.txt"))
-BOX = "RTX 3090 (24 GB) + AMD EPYC 7443, 23 threads, huge pages on"
+BOX = "RTX 3090 (24 GB) at 225 W + AMD EPYC 7443, 23 threads, huge pages on"
 
 
 def base(title, ylabel):
@@ -49,7 +51,7 @@ def foot(fig, text):
     fig.tight_layout(rect=(0, 0.07 if "\n" in text else 0.04, 1, 1))
 
 
-def lines(ax, k, fmt, marks):
+def lines(ax, k, fmt, marks, above=()):
     for runs, c, label, dx, dy, ha in ((cpu, CPU, "CPU only", -8, 8, "right"), (gpu, GPU, "GPU", 8, -14, "left")):
         xs = [n for n in sorted(runs) if k(runs[n]) is not None]
         ys = [k(runs[n]) for n in xs]
@@ -58,6 +60,8 @@ def lines(ax, k, fmt, marks):
             if x in marks:
                 # the CPU's 42 sits just under a dashed line: its label goes beside it
                 at = (9, -13, "left") if (x, c) == (42, CPU) else (dx, dy, ha)
+                if c == GPU and x in above:
+                    at = (0, 8, "center")
                 ax.annotate(fmt(y), (x, y), textcoords="offset points", xytext=at[:2], ha=at[2], fontsize=9, color=INK)
 
 
@@ -78,8 +82,8 @@ fig, ax = base("Peak host memory by block size", "GiB")
 ax.set_ylim(0, 290)
 for g in (64, 128, 256):
     ax.axhline(g, color=REF, lw=1, ls=(0, (5, 4)))
-    ax.text(120, g + 4, f"{g} GB of RAM", color=MUTED, fontsize=9.5, ha="center")
-lines(ax, lambda r: r[2], lambda y: f"{y:.0f}", (8, 16, 24, 42, 80, 160))
+    ax.text(120, g - 11 if g == 64 else g + 4, f"{g} GB of RAM", color=MUTED, fontsize=9.5, ha="center")
+lines(ax, lambda r: r[2], lambda y: f"{y:.0f}", (8, 16, 24, 42, 80, 160), above=(42, 80, 160))
 ax.legend(loc="lower right", frameon=False)
 foot(fig, "Measured on the same machine type. Above 42 transfers the leaves are proved one after another, so memory stays at one\n"
           "leaf's worth. The card's own 24 GB is not counted.")
