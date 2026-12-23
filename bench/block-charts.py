@@ -99,7 +99,7 @@ foot(fig, f"Measured: {BOX}. Proving only; every proof verified.")
 fig.savefig(f"{out}/block-time.png"); plt.close(fig)
 
 # peak memory
-fig, ax = base("Peak host memory by block size", "GiB")
+fig, ax = base("Peak RAM by block size", "GiB")
 ax.set_ylim(0, 345)
 for g in (64, 128, 256):
     ax.axhline(g, color=REF, lw=1, ls=(0, (5, 4)))
@@ -107,8 +107,8 @@ for g in (64, 128, 256):
 lines(ax, lambda r: r[2], lambda y: f"{y:.0f}", (8, 16, 24, 42, 80, 160), above=(42, 80, 160))
 leaves71(ax, lambda r: r[2], lambda y: f"{y:.0f}", {(GPU, 71): (0, 10, "center"), (GPU, 142): (0, 10, "center"), (CPU, 71): (10, -4, "left")})
 ax.legend(loc="upper right", ncol=2, frameon=False, fontsize=10)
-foot(fig, "Measured on the same machine type. Above 42 transfers the leaves are proved one after another, so memory stays at one\n"
-          "leaf's worth. The card's own 24 GB is not counted.")
+foot(fig, "Measured on the same machine type. Lines: one proof up to 42 transfers, then leaves of 40 and a fold. Leaves are\n"
+          "proved one after another, so RAM follows the size of a leaf, not of the block. The card's 24 GB is not counted.")
 fig.savefig(f"{out}/block-memory.png"); plt.close(fig)
 
 # one machine against four, 160 transfers
