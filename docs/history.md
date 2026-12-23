@@ -155,6 +155,14 @@ before that, the fold of 80 and all of 160 after. Its log is `bench/block-rebuil
 | 80 | 59.1 + 18.2 = 77.3 s | 127 GiB |
 | 160 | 127.4 + 31.3 = 158.7 s | 128 GiB |
 
+## The same kernels on a CPU
+
+23 December 2026: could a machine without a card save memory the same way? The rebuild mode with its kernels built
+for the CPU (OpenMP, no vector code) proved 8 transfers in 24.0 GiB and 127 s, against 39.5 GiB and 9.7 s for Plonky3,
+with the same quotients. Too slow to keep. Splitting a block into two proofs and a fold saves more: 42 transfers in
+103 GiB and 135 s against 241 GiB and 99 s
+([cpu-memory.txt](https://github.com/plowsof/monero-pq-regtest/blob/master/bench/results/cpu-memory.txt)).
+
 ## Before this repository
 
 The kernels started as the Poseidon2 GPU path of monero-pq-regtest (December 2026), which ran a 42-transaction block

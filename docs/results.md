@@ -37,10 +37,9 @@ this box's CPU took 99.2 s at 42 transfers. Proving only. Every proof verified.
   blowup 2.
 - The biggest fold run so far checks 4 leaves of 40 (499,504 compressions; a 2^23-row table holds 838,860).
 - The circuit packs 28 arithmetic operations a row, 48 in the two rows with leaves of 71 (28 took 42.8 s and 141 GiB
-  at 71, with a 5.1 MB proof). The card rebuilds the BLAKE2s table only while no other table is as tall; at 14 a row,
-  the packing `pq-block-aggregate` uses, the arithmetic table is as tall at 2 and 8 transfers (and, from operation
-  counts, at 16 and 24). The BLAKE2s table is then built whole on the CPU, and the tool is faster without the card: 8
-  transfers took 27.5 s with it, 16.4 s without.
+  at 71, with a 5.1 MB proof). The card rebuilds the BLAKE2s table only while no other table is as tall. At 14 a row
+  the arithmetic table is as tall at 8 transfers, and the card is slower than the CPU: `pq-block-aggregate` at blowup 8
+  took 33.3 s with it and 22.8 s without. At 28 a row it took 11.5 s and 22.4 s, and 42 transfers 32.3 s and 98.9 s.
 - These times leave out running the circuit: 4.7 s a block at 42 transfers, 7.9 s at 71.
 - Building the circuit and preparing the prover are paid once for each leaf size (142 + 43 s at 42 transfers, 242 + 72
   s at 71). The first proof on a new machine also compiles the quotient's programs (87 to 90 s), then keeps them on
@@ -49,6 +48,22 @@ this box's CPU took 99.2 s at 42 transfers. Proving only. Every proof verified.
 ![Proving time of a 160-transfer block: one machine against four, CPU against GPU](block-timeline.png)
 
 Logs: [GPU](../bench/block-rebuild-3090.txt), [CPU](../bench/block-scaling-3090.txt).
+
+## Migration proofs
+
+Folding migration proofs, 23 December 2026, another box of the same type. GB is 10^9 bytes. The card's limit was 225
+W, 300 W for the Polyseed row.
+
+| what is folded | CPU | GPU | peak memory, CPU | peak memory, GPU |
+|---|---|---|---|---|
+| 1 spend-key migration, blowup 8 | 23.0 s | **11.6 s** | 122 GB | **44 GB** |
+| 8 spend-key migrations, blowup 2 | 126.3 s | **48.7 s** | 371 GB | **183 GB** |
+| a whole Polyseed migration (20 proofs), blowup 2 | 101.5 s | **29.0 s** | 276 GB | **99 GB** |
+
+The two spend-key rows need more than Plonky3-recursion's default of 2 steps of a sum in a row (`with_horner_pack_k`:
+4 and 8 here). At 2 the arithmetic table is as tall as the BLAKE2s table: one migration took 39.8 s and 162 GB with
+the card, and eight ran out of memory at 503 GB. Logs:
+[migration-fold-gpu.txt](https://github.com/plowsof/monero-pq-regtest/blob/master/bench/results/migration-fold-gpu.txt).
 
 ## Where a 42-transfer leaf's time goes
 
