@@ -23,7 +23,7 @@ this box's CPU took 99.2 s at 42 transfers. Proving only. Every proof verified.
 
 ![Proving time by block size, CPU against GPU](block-time.png)
 
-![Peak host memory by block size](block-memory.png)
+![Peak RAM by block size](block-memory.png)
 
 - One card proves a block of 142 transfers inside Monero's 120 s block time: two leaves of 71, then a fold, in one
   proof of 6.1 MB, 43 KB a transfer.
