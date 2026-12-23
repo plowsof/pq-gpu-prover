@@ -93,20 +93,20 @@ ax.axvline(42, color=REF, lw=1, ls=(0, (2, 4)))
 ax.text(44, 500, "lines: one proof up to 42,\nthen leaves of 40 + a fold", color=MUTED, fontsize=9.5, va="top")
 secs = lambda y: f"{y:.0f} s" if y >= 100 else f"{y:.1f} s"
 lines(ax, lambda r: sum(r[0]) + r[1], secs, (42, 80, 160))
-leaves71(ax, lambda r: sum(r[0]) + r[1], secs, {(GPU, 71): (0, -17, "center"), (GPU, 142): (0, -18, "center"), (CPU, 71): (10, -4, "left")})
+leaves71(ax, lambda r: sum(r[0]) + r[1], secs, {(GPU, 71): (0, -17, "center"), (GPU, 142): (0, -18, "center"), (CPU, 71): (10, -5, "left")})
 ax.legend(loc="upper left", bbox_to_anchor=(0.0, 0.86), frameon=False)
 foot(fig, f"Measured: {BOX}. Proving only; every proof verified.")
 fig.savefig(f"{out}/block-time.png"); plt.close(fig)
 
 # peak memory
 fig, ax = base("Peak host memory by block size", "GiB")
-ax.set_ylim(0, 290)
+ax.set_ylim(0, 345)
 for g in (64, 128, 256):
     ax.axhline(g, color=REF, lw=1, ls=(0, (5, 4)))
     ax.text(112, g - 12 if g == 64 else g + 4, f"{g} GB of RAM", color=MUTED, fontsize=9.5, ha="center")
 lines(ax, lambda r: r[2], lambda y: f"{y:.0f}", (8, 16, 24, 42, 80, 160), above=(42, 80, 160))
 leaves71(ax, lambda r: r[2], lambda y: f"{y:.0f}", {(GPU, 71): (0, 10, "center"), (GPU, 142): (0, 10, "center"), (CPU, 71): (10, -4, "left")})
-ax.legend(loc="lower right", frameon=False)
+ax.legend(loc="upper right", ncol=2, frameon=False, fontsize=10)
 foot(fig, "Measured on the same machine type. Above 42 transfers the leaves are proved one after another, so memory stays at one\n"
           "leaf's worth. The card's own 24 GB is not counted.")
 fig.savefig(f"{out}/block-memory.png"); plt.close(fig)

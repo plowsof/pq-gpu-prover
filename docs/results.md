@@ -6,8 +6,8 @@ The numbers behind the [README](../README.md)'s graph: current ones only. Attemp
 ![160 transfers go into 4 leaf proofs of 40, the 4 leaves into one fold, which gives one block proof](block-tree.png)
 
 All measured, 22 December 2026: RTX 3090 (24 GB, PCIe 4.0 x16) held to 225 W by its host (default 350 W), AMD EPYC
-7443 on 23 threads, huge pages on. CPU: Plonky3 on another box of the same type; this box's CPU took 99.2 s at 42
-transfers. Proving only. Every proof verified.
+7443 on 23 threads, huge pages on. CPU: Plonky3 on another box of the same type, but for 71 transfers on this one;
+this box's CPU took 99.2 s at 42 transfers. Proving only. Every proof verified.
 
 | transfers | proofs | CPU | GPU | CPU / GPU | peak host memory, CPU | peak host memory, GPU |
 |---|---|---|---|---|---|---|
@@ -16,7 +16,7 @@ transfers. Proving only. Every proof verified.
 | 16 | 1 | 22.96 s | 13.29 s | 1.7 | 79 GiB | 36 GiB |
 | 24 | 1 | 52.47 s | 23.24 s | 2.3 | 146 GiB | 62 GiB |
 | 42 | 1 | 95.71 s | 32.51 s | 2.9 | 242 GiB | 79 GiB |
-| **71** | 1 | not run yet | **40.2 s** |  |  | 128 GiB |
+| **71** | 1 | 111.1 s | **40.2 s** | 2.8 | 313 GiB | 128 GiB |
 | 80 | 2 leaves + fold | 191.3 + 44.5 = 235.8 s | 64.2 + 18.3 = 82.5 s | 2.9 | 238 GiB | 78 GiB |
 | **142** | 2 leaves + fold | not run | 75.8 + 27.3 = **103.0 s** | | | 128 GiB |
 | 160 | 4 leaves + fold | 383.0 + 95.6 = 478.6 s | 127.2 + 31.1 = 158.4 s | 3.0 | 238 GiB | 79 GiB |

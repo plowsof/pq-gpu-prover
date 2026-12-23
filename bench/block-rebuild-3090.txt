@@ -76,3 +76,7 @@ day circuit, 2 blocks of 71 transfers (blocks made in 704.388252971s): built in 
 day proof (blake2s, 2 blocks of 71 transfers, blowup 2^1): prepared in 18.818366929s, proved in 27.263017977s, checked in 51.299436ms, 6061334 bytes (block proofs 12269944 bytes in all)
 Elapsed (wall clock) time (h:mm:ss or m:ss): 13:31.54
 Maximum resident set size (kbytes): 134601436
+=== 00:04:31 cpu71: Plonky3 on the CPU, PQT_TRANSFERS=71 PQT_ALU_LANES=48
+outer proof (blake2s, 71 transfers): prepared in 74.238919362s, proved in 111.093221462s, checked in 41.310913ms, 6141308 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 7:42.45
+Maximum resident set size (kbytes): 328189220
