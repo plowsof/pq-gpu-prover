@@ -1,11 +1,13 @@
 //! Added to this copy of p3-merkle-tree (pq-zk/vendor): Merkle trees whose leaf matrices stay on a device,
 //! such as a GPU, computed there as coset LDEs (`Mmcs::commit_ldes_on_device`). The digests come back to the
 //! host; rows are read from the device when opened. Anything that asks for the matrices themselves gets a
-//! copy downloaded once. With no hooks set nothing changes.
+//! copy downloaded once, or the device side's own if it is in host memory. With no hooks set nothing changes.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use p3_commit::DeviceLde;
@@ -44,6 +46,8 @@ pub struct DeviceHooks {
     pub siblings: fn(u64, &[(usize, usize)], &mut [u32]) -> bool,
     /// A whole matrix of a handle, row-major.
     pub download: fn(u64, usize, &mut [u32]) -> bool,
+    /// A matrix of a handle that is in host memory already, lent instead of downloaded; None: download it.
+    pub lend: fn(u64, usize) -> Option<Arc<Vec<u32>>>,
     pub free: fn(u64),
 }
 
@@ -61,11 +65,27 @@ pub(crate) fn hooks() -> Option<&'static DeviceHooks> {
     }
 }
 
+/// A matrix in host memory: its own copy, or the device side's, lent and kept alive here.
+struct HostMat<F> {
+    mat: ManuallyDrop<RowMajorMatrix<F>>,
+    lent: Option<Arc<Vec<u32>>>,
+}
+
+impl<F> Drop for HostMat<F> {
+    fn drop(&mut self) {
+        if self.lent.is_none() {
+            // Its own memory, dropped once, here; lent memory is the Arc's.
+            unsafe { ManuallyDrop::drop(&mut self.mat) };
+        }
+    }
+}
+
 /// Leaf matrices on the device: their handle and shapes, and a host copy made on first request.
 pub struct DeviceLeaves<F> {
     pub(crate) handle: u64,
     pub(crate) dims: Vec<Dimensions>,
-    host: AtomicPtr<Vec<RowMajorMatrix<F>>>,
+    /// Matrices copied back or lent, each the first time it is asked for.
+    host: Vec<AtomicPtr<HostMat<F>>>,
 }
 
 impl<F> fmt::Debug for DeviceLeaves<F> {
@@ -76,50 +96,52 @@ impl<F> fmt::Debug for DeviceLeaves<F> {
 
 impl<F> DeviceLeaves<F> {
     pub(crate) fn new(handle: u64, dims: Vec<Dimensions>) -> Self {
-        Self { handle, dims, host: AtomicPtr::new(core::ptr::null_mut()) }
+        let host = dims.iter().map(|_| AtomicPtr::new(core::ptr::null_mut())).collect();
+        Self { handle, dims, host }
     }
 }
 
 impl<F: Clone + Send + Sync> DeviceLeaves<F> {
-    /// The matrices, downloaded the first time.
-    pub(crate) fn host(&self) -> &Vec<RowMajorMatrix<F>> {
-        let p = self.host.load(Ordering::Acquire);
+    /// Matrix i, lent or downloaded the first time.
+    pub(crate) fn host_mat(&self, i: usize) -> &RowMajorMatrix<F> {
+        let p = self.host[i].load(Ordering::Acquire);
         if !p.is_null() {
             // Set once below and freed only on drop.
-            return unsafe { &*p };
+            return unsafe { &(*p).mat };
         }
         assert_eq!(core::mem::size_of::<F>(), 4, "device leaves hold 32-bit field elements");
         let hooks = hooks().expect("device leaves without device hooks");
-        let mats: Vec<RowMajorMatrix<F>> = self
-            .dims
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                let mut w = alloc::vec![0u32; d.height * d.width];
-                assert!((hooks.download)(self.handle, i, &mut w), "device download failed");
-                let mut w = core::mem::ManuallyDrop::new(w);
-                // Same size and alignment; the words are field elements the device computed.
-                let v = unsafe { Vec::from_raw_parts(w.as_mut_ptr().cast::<F>(), w.len(), w.capacity()) };
-                RowMajorMatrix::new(v, d.width)
-            })
-            .collect();
-        let b = Box::into_raw(Box::new(mats));
-        match self.host.compare_exchange(core::ptr::null_mut(), b, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => unsafe { &*b },
+        let d = &self.dims[i];
+        let lent = (hooks.lend)(self.handle, i).filter(|w| w.len() == d.height * d.width);
+        // Same size and alignment; the words are field elements the device computed.
+        let v = if let Some(w) = &lent {
+            // Only read, through shared references, and never freed or grown: HostMat keeps the Arc and leaves this
+            // Vec undropped.
+            unsafe { Vec::from_raw_parts(w.as_ptr().cast_mut().cast::<F>(), w.len(), w.len()) }
+        } else {
+            let mut w = alloc::vec![0u32; d.height * d.width];
+            assert!((hooks.download)(self.handle, i, &mut w), "device download failed");
+            let mut w = ManuallyDrop::new(w);
+            unsafe { Vec::from_raw_parts(w.as_mut_ptr().cast::<F>(), w.len(), w.capacity()) }
+        };
+        let mat = ManuallyDrop::new(RowMajorMatrix::new(v, d.width));
+        let b = Box::into_raw(Box::new(HostMat { mat, lent }));
+        match self.host[i].compare_exchange(core::ptr::null_mut(), b, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => unsafe { &(*b).mat },
             Err(other) => {
                 drop(unsafe { Box::from_raw(b) });
-                unsafe { &*other }
+                unsafe { &(*other).mat }
             }
         }
     }
 
-    /// Rows `(matrix, row)`, each as field elements.
+    /// The matrices, each downloaded the first time.
+    pub(crate) fn host(&self) -> Vec<&RowMajorMatrix<F>> {
+        (0..self.dims.len()).map(|i| self.host_mat(i)).collect()
+    }
+
+    /// Rows `(matrix, row)`, each as field elements, read from the device.
     pub(crate) fn rows(&self, req: &[(usize, usize)]) -> Vec<Vec<F>> {
-        let p = self.host.load(Ordering::Acquire);
-        if !p.is_null() {
-            let mats = unsafe { &*p };
-            return req.iter().map(|&(m, r)| mats[m].row_slice(r).unwrap().to_vec()).collect();
-        }
         let hooks = hooks().expect("device leaves without device hooks");
         let total: usize = req.iter().map(|&(m, _)| self.dims[m].width).sum();
         let mut w = alloc::vec![0u32; total];
@@ -142,9 +164,11 @@ impl<F: Clone + Send + Sync> DeviceLeaves<F> {
 
 impl<F> Drop for DeviceLeaves<F> {
     fn drop(&mut self) {
-        let p = *self.host.get_mut();
-        if !p.is_null() {
-            drop(unsafe { Box::from_raw(p) });
+        for p in &mut self.host {
+            let p = *p.get_mut();
+            if !p.is_null() {
+                drop(unsafe { Box::from_raw(p) });
+            }
         }
         if let Some(h) = hooks() {
             (h.free)(self.handle);

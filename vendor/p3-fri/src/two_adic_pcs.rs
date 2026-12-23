@@ -1080,7 +1080,7 @@ where
         idx: usize,
         domain: Self::Domain,
     ) -> Self::EvaluationsOnDomain<'a> {
-        let lde = self.mmcs.get_matrices(prover_data)[idx];
+        let lde = self.mmcs.get_matrix(prover_data, idx);
         if domain.shift() == Val::GENERATOR && lde.height() >= domain.size() {
             return lde.split_rows(domain.size()).0.as_cow().bit_reverse_rows();
         }
@@ -1436,7 +1436,7 @@ where
                         .iter()
                         .map(|t| {
                             let r = reqs.iter().zip(&plan).find(|(_, p)| p[0].0 == t.handle).unwrap().0;
-                            self.mmcs.get_matrices(r.prover_data)[t.mat]
+                            self.mmcs.get_matrix(r.prover_data, t.mat)
                         })
                         .collect();
                     let alphas: Vec<Challenge> = alpha.powers().take(global_max_width).collect();

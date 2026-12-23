@@ -256,12 +256,35 @@ where
 
     // Build PCS inputs for every instance and commit in a single batch.
     let main_commit_inputs = info_span!("copy traces").in_scope(|| {
+        let tallest = instances.iter().map(|inst| inst.trace.height()).max().unwrap_or(0);
+        let one_tallest = instances.iter().filter(|inst| inst.trace.height() == tallest).count() == 1;
         instances
             .iter()
             .zip(ext_trace_domains.iter().cloned())
             .map(|(inst, dom)| {
-                let values: Vec<Val<SC>> = inst.trace.values.par_iter().copied().collect();
-                (dom, RowMajorMatrix::new(values, inst.trace.width))
+                // (zeros cost nothing until written: a trace the device keeps in another form is not copied)
+                let (width, height, table_width) = (inst.trace.width, inst.trace.height(), inst.air.width());
+                let mut values = Val::<SC>::zero_vec(height * table_width);
+                let alone = one_tallest && height == tallest;
+                let source = crate::gpu_hook::words(&inst.trace.values)
+                    .map(|values| crate::gpu_hook::TraceSource { values, width, height, table_width, alone });
+                let stood_in = match (crate::gpu_hook::trace_stand_in(), &source) {
+                    (Some(f), Some(s)) => f(s, values.as_ptr() as usize),
+                    _ => false,
+                };
+                if !stood_in && width == table_width {
+                    values
+                        .par_chunks_mut(1 << 16)
+                        .zip(inst.trace.values.par_chunks(1 << 16))
+                        .for_each(|(d, s)| d.copy_from_slice(s));
+                } else if !stood_in {
+                    let made = match (crate::gpu_hook::trace_expand(), &source, crate::gpu_hook::words_mut(&mut values)) {
+                        (Some(f), Some(s), Some(out)) => f(s, out),
+                        _ => false,
+                    };
+                    assert!(made, "a trace has {width} of its table's {table_width} columns, and nothing makes the rest");
+                }
+                (dom, RowMajorMatrix::new(values, table_width))
             })
             .collect::<Vec<_>>()
     });
@@ -295,21 +318,28 @@ where
         .zip(ext_trace_domains.iter().cloned())
         .for_each(|((i, inst), ext_domain)| {
             if !all_lookups[i].is_empty() {
+                let _span = info_span!("permutation trace", air_idx = i).entered();
+                // A trace of the table's last columns alone: the lookups count columns from its first.
+                let skipped = inst.air.width() - inst.trace.width;
+                let shifted = (skipped > 0)
+                    .then(|| crate::gpu_hook::lookups_without_first(all_lookups[i], skipped));
+                let preprocessed = info_span!("preprocessed trace").in_scope(|| inst.air.preprocessed_trace());
                 // Compute the permutation argument trace and the AIR's single terminal.
                 let (generated_perm, terminal) = lookup_gadget
                     .generate_permutation::<Val<SC>, SC::Challenge>(
                         inst.trace,
-                        &inst.air.preprocessed_trace(),
+                        &preprocessed,
                         &inst.public_values,
-                        all_lookups[i],
+                        shifted.as_deref().unwrap_or(all_lookups[i]),
                         &challenges_per_instance[i],
                     );
+                drop(preprocessed);
 
                 // Record the AIR's terminal for transcript observation and proof emission.
                 lookup_terminals[i] = terminal;
 
                 #[cfg(debug_assertions)]
-                {
+                if skipped == 0 {
                     use crate::check_constraints::check_constraints;
 
                     let preprocessed_trace = inst.air.preprocessed_trace();
@@ -335,7 +365,7 @@ where
 
     // Debug-only: verify that all lookup sums balance across instances.
     #[cfg(debug_assertions)]
-    {
+    if instances.iter().all(|inst| inst.trace.width == inst.air.width()) {
         use p3_lookup::debug_util::{LookupDebugInstance, check_lookups};
 
         let preprocessed_traces: Vec<_> = instances
@@ -475,8 +505,9 @@ where
                 )
             })();
             let q_values = match device {
-                Some(q) => q,
-                None => {
+                Some(q) if !crate::gpu_hook::check_device() => q,
+                device => {
+                let cpu = {
             // Evaluate the committed main trace on the quotient domain via LDE.
             let trace_on_quotient_domain =
                 pcs.get_evaluations_on_domain(&main_data, i, quotient_domain);
@@ -525,6 +556,12 @@ where
                 preprocessed_on_quotient_domain.as_ref(),
                 alpha,
             )
+                };
+                if let Some(q) = device {
+                    assert!(q == cpu, "the quotient from traces on the device differs from the CPU's");
+                    crate::gpu_hook::count_checked();
+                }
+                cpu
                 }
             };
 
@@ -1253,6 +1290,9 @@ where
             permutation_challenges,
             permutation_vals,
         )?;
+        if !crate::gpu_hook::registers_fit(&prog) {
+            return None;
+        }
         // rows r0 .. r0 + n of a matrix, wrapping around its height
         let gather = |m: &Mat, r0: usize, n: usize| -> Vec<Val<SC>> {
             let (h, w) = (m.height(), m.width());

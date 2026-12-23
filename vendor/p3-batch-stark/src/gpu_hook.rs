@@ -2,12 +2,16 @@
 //! compiled here into a small register program. Its result must equal [`crate::prover::quotient_values`]'s
 //! exactly; field arithmetic is exact, so the order of evaluation does not matter.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use hashbrown::HashMap;
-use p3_air::symbolic::{BaseEntry, BaseLeaf, ExtEntry, ExtLeaf, SymbolicExpr, SymbolicExpression, SymbolicExpressionExt};
+use p3_air::symbolic::{
+    BaseEntry, BaseLeaf, ExtEntry, ExtLeaf, SymbolicExpr, SymbolicExpression, SymbolicExpressionExt, SymbolicVariable,
+};
 use p3_field::{ExtensionField, Field};
+use p3_lookup::Lookup;
 
 /// Instructions, four words each: op, destination register, two operands.
 pub mod op {
@@ -164,6 +168,18 @@ pub fn check() -> bool {
     CHECK.load(Ordering::SeqCst)
 }
 
+static CHECK_DEVICE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// With `on`, every quotient computed from traces kept on a device is computed by the CPU too, from the same traces
+/// copied back, and a difference panics: for tests.
+pub fn set_check_device(on: bool) {
+    CHECK_DEVICE.store(on, Ordering::SeqCst);
+}
+
+pub fn check_device() -> bool {
+    CHECK_DEVICE.load(Ordering::SeqCst)
+}
+
 /// How many hook results were compared with the CPU's and found equal.
 pub fn checked() -> usize {
     CHECKED.load(Ordering::SeqCst)
@@ -214,11 +230,115 @@ pub fn hook() -> Option<QuotientHook> {
     }
 }
 
+static MAX_BASE_REGS: AtomicUsize = AtomicUsize::new(usize::MAX);
+static MAX_EXT_REGS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// The most registers a quotient program may have for the hook to take it: a bigger one stays on the CPU, and its
+/// traces are not copied out for the hook.
+pub fn set_max_registers(base: usize, ext: usize) {
+    MAX_BASE_REGS.store(base, Ordering::SeqCst);
+    MAX_EXT_REGS.store(ext, Ordering::SeqCst);
+}
+
+pub(crate) fn registers_fit<F, EF>(prog: &Program<F, EF>) -> bool {
+    prog.base_regs as usize <= MAX_BASE_REGS.load(Ordering::SeqCst)
+        && prog.ext_regs as usize <= MAX_EXT_REGS.load(Ordering::SeqCst)
+}
+
+/// A trace about to be committed. It may be narrower than its table, and then holds the table's last columns, from
+/// which a hook can make the others.
+pub struct TraceSource<'a> {
+    pub values: &'a [u32],
+    pub width: usize,
+    pub height: usize,
+    pub table_width: usize,
+    /// No other table of the batch is as tall or taller: its rows alone are the leaves of the commitment's tree.
+    pub alone: bool,
+}
+
+/// Says whether the device keeps a trace as something smaller and reads none of it from host memory again, given the
+/// address of the zeros the prover would copy it into: if so, those zeros are committed as its stand-in, and no copy
+/// is made.
+pub type TraceStandIn = fn(&TraceSource<'_>, usize) -> bool;
+/// Writes the whole table of a trace that holds only its last columns; false if it cannot.
+pub type TraceExpand = fn(&TraceSource<'_>, &mut [u32]) -> bool;
+
+static STAND_IN: AtomicUsize = AtomicUsize::new(0);
+static EXPAND: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_trace_expand(f: Option<TraceExpand>) {
+    EXPAND.store(f.map_or(0, |f| f as usize), Ordering::SeqCst);
+}
+
+pub fn trace_expand() -> Option<TraceExpand> {
+    match EXPAND.load(Ordering::SeqCst) {
+        0 => None,
+        // Only ever stored from a TraceExpand.
+        p => Some(unsafe { core::mem::transmute::<usize, TraceExpand>(p) }),
+    }
+}
+
+/// A table's lookups for a trace without the table's first `skipped` columns.
+pub(crate) fn lookups_without_first<F: Field>(lookups: &[Lookup<F>], skipped: usize) -> Vec<Lookup<F>> {
+    fn shift<F: Field>(e: &SymbolicExpression<F>, by: usize) -> SymbolicExpression<F> {
+        let arc = |x: &SymbolicExpression<F>| Arc::new(shift(x, by));
+        match e {
+            SymbolicExpr::Leaf(BaseLeaf::Variable(v)) if matches!(v.entry, BaseEntry::Main { .. }) => {
+                let index = v.index.checked_sub(by).expect("a lookup reads a column the trace does not hold");
+                SymbolicExpr::Leaf(BaseLeaf::Variable(SymbolicVariable::new(v.entry, index)))
+            }
+            SymbolicExpr::Leaf(_) => e.clone(),
+            SymbolicExpr::Add { x, y, degree_multiple } => {
+                SymbolicExpr::Add { x: arc(x), y: arc(y), degree_multiple: *degree_multiple }
+            }
+            SymbolicExpr::Sub { x, y, degree_multiple } => {
+                SymbolicExpr::Sub { x: arc(x), y: arc(y), degree_multiple: *degree_multiple }
+            }
+            SymbolicExpr::Mul { x, y, degree_multiple } => {
+                SymbolicExpr::Mul { x: arc(x), y: arc(y), degree_multiple: *degree_multiple }
+            }
+            SymbolicExpr::Neg { x, degree_multiple } => {
+                SymbolicExpr::Neg { x: arc(x), degree_multiple: *degree_multiple }
+            }
+        }
+    }
+    let all = |es: &[SymbolicExpression<F>]| es.iter().map(|e| shift(e, skipped)).collect::<Vec<_>>();
+    lookups
+        .iter()
+        .map(|l| {
+            let mut l = l.clone();
+            l.elements = l.elements.iter().map(|t| all(t)).collect();
+            l.multiplicities = all(&l.multiplicities);
+            l.flags = l.flags.as_ref().map(|f| all(f));
+            l
+        })
+        .collect()
+}
+
+pub fn set_trace_stand_in(f: Option<TraceStandIn>) {
+    STAND_IN.store(f.map_or(0, |f| f as usize), Ordering::SeqCst);
+}
+
+pub fn trace_stand_in() -> Option<TraceStandIn> {
+    match STAND_IN.load(Ordering::SeqCst) {
+        0 => None,
+        // Only ever stored from a TraceStandIn.
+        p => Some(unsafe { core::mem::transmute::<usize, TraceStandIn>(p) }),
+    }
+}
+
 /// Field elements as their 32-bit words (KoalaBear and BabyBear are one u32 in Montgomery form).
 pub fn words<F: Field>(v: &[F]) -> Option<&[u32]> {
     (core::mem::size_of::<F>() == 4 && core::mem::align_of::<F>() == 4)
         // Same size and alignment, and every bit pattern stored is a valid u32.
         .then(|| unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u32>(), v.len()) })
+}
+
+/// As `words`, to write to.
+pub fn words_mut<F: Field>(v: &mut [F]) -> Option<&mut [u32]> {
+    (core::mem::size_of::<F>() == 4 && core::mem::align_of::<F>() == 4)
+        // As above; the writer puts field elements' words there.
+        .then(|| unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u32>(), v.len()) })
 }
 
 pub fn word<F: Field>(v: F) -> u32 {

@@ -1,0 +1,78 @@
+Block proving time against block size with the BLAKE2s table rebuilt on the card, 22 December 2026.
+One vast.ai box: RTX 3090 (24 GB, PCIe 4.0 x16), AMD EPYC 7443, 503 GB of RAM, 46 hardware threads for the container
+(cgroup). RAYON_NUM_THREADS=23, GLIBC_TUNABLES=glibc.malloc.hugetlb=1 on every run unless it says otherwise.
+The host lowered the card's power limit to 225 W (default 350 W) that evening. It was read at 23:17, not before each
+run; the step only the card does (hashing the leaves of the 2^24-row table) shows when: 3.0 s until about 22:05, 4.1 s
+from 22:07 on, so all of these runs had the lower limit.
+monero-pq-regtest tests/recursion.rs (--features d8,cuda), as in block-scaling-3090.txt, with PQT_GPU=rebuild:
+pq-gpu-prover 64bf563 (846e320 for the runs of 71 transfers, which works the same on these tables), Plonky3-recursion
+fork 5b39900a (the circuit hands over the table's 16 bus columns).
+Arithmetic operations packed a row: 28 (PQT_ALU_LANES), 48 where it says so.
+The quotient's programs were compiled by an earlier run. Peak memory: /usr/bin/time maximum resident set, in KiB.
+=== 22:41:59 r42p: PQT_GPU=rebuild PQT_TRACE=1
+outer proof (blake2s, 42 transfers): prepared in 43.132036134s, proved in 32.348323118s, checked in 41.983721ms, 4984251 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 3:58.87
+Maximum resident set size (kbytes): 82669536
+=== 22:45:59 r42q: PQT_GPU=rebuild PQT_TRACE=1
+outer proof (blake2s, 42 transfers): prepared in 42.984657855s, proved in 32.510693052s, checked in 43.971854ms, 4993211 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 3:57.13
+Maximum resident set size (kbytes): 82598384
+=== 22:49:57 p2: PQT_TRANSFERS=2 PQT_GPU=rebuild
+outer proof (blake2s, 2 transfers): prepared in 1.767670171s, proved in 3.800669292s, checked in 35.366926ms, 4634230 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:12.04
+Maximum resident set size (kbytes): 13150388
+=== 22:50:09 p8: PQT_TRANSFERS=8 PQT_GPU=rebuild
+outer proof (blake2s, 8 transfers): prepared in 7.18478288s, proved in 7.267863608s, checked in 37.704417ms, 4796567 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:42.35
+Maximum resident set size (kbytes): 20476528
+=== 22:50:51 p16: PQT_TRANSFERS=16 PQT_GPU=rebuild
+outer proof (blake2s, 16 transfers): prepared in 16.14074178s, proved in 13.292835814s, checked in 40.615663ms, 4889686 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 1:29.27
+Maximum resident set size (kbytes): 37717244
+=== 22:52:21 p24: PQT_TRANSFERS=24 PQT_GPU=rebuild
+outer proof (blake2s, 24 transfers): prepared in 24.34860535s, proved in 23.241521277s, checked in 43.042638ms, 4968120 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 2:17.25
+Maximum resident set size (kbytes): 64660896
+=== 22:54:38 g2: 2 leaves of 40 and a fold
+block 0: 40 transfers, outer proof 5022776 bytes, proved in 32.080231791s
+block 1: 40 transfers, outer proof 5024056 bytes, proved in 32.10880968s
+day circuit, 2 blocks of 40 transfers (blocks made in 411.03252911s): built in 47.160293728s, ran in 1.727782352s; 249752 BLAKE2s compressions; alu 18720301 ops, witness 28366593
+day proof (blake2s, 2 blocks of 40 transfers, blowup 2^1): prepared in 14.615841173s, proved in 18.27126061s, checked in 42.14772ms, 4934230 bytes (block proofs 10046832 bytes in all)
+Elapsed (wall clock) time (h:mm:ss or m:ss): 8:16.77
+Maximum resident set size (kbytes): 81712328
+=== 23:02:55 g4: 4 leaves of 40 and a fold
+block 0: 40 transfers, outer proof 5037240 bytes, proved in 32.225594866s
+block 1: 40 transfers, outer proof 5038968 bytes, proved in 32.291386596s
+block 2: 40 transfers, outer proof 5023992 bytes, proved in 31.215723689s
+block 3: 40 transfers, outer proof 5036728 bytes, proved in 31.510000706s
+day circuit, 4 blocks of 40 transfers (blocks made in 773.438212994s): built in 98.39761107s, ran in 3.383907077s; 499504 BLAKE2s compressions; alu 37440595 ops, witness 56731959
+day proof (blake2s, 4 blocks of 40 transfers, blowup 2^1): prepared in 30.534158553s, proved in 31.149917767s, checked in 42.587876ms, 5039544 bytes (block proofs 20136928 bytes in all)
+Elapsed (wall clock) time (h:mm:ss or m:ss): 15:40.78
+Maximum resident set size (kbytes): 82449588
+=== 22:27:21 cpu8: Plonky3 on the CPU, PQT_TRANSFERS=8
+outer proof (blake2s, 8 transfers): prepared in 6.766555925s, proved in 9.854791811s, checked in 28.102355ms, 4801719 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:43.61
+Maximum resident set size (kbytes): 41517060
+=== 22:28:05 cpu42: Plonky3 on the CPU, PQT_TRANSFERS=42
+outer proof (blake2s, 42 transfers): prepared in 42.749587806s, proved in 99.154812665s, checked in 35.607165ms, 4976731 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 5:02.66
+Maximum resident set size (kbytes): 253381696
+=== 22:33:08 cpu42t46: Plonky3 on the CPU, PQT_TRANSFERS=42 RAYON_NUM_THREADS=46
+outer proof (blake2s, 42 transfers): prepared in 41.875545281s, proved in 106.375577699s, checked in 34.685393ms, 4991195 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 5:13.37
+Maximum resident set size (kbytes): 253555548
+=== 23:37:14 w71a: PQT_TRANSFERS=71 PQT_GPU=rebuild PQT_TRACE=1
+outer proof (blake2s, 71 transfers): prepared in 74.000422697s, proved in 42.814302499s, checked in 46.184312ms, 5105051 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 6:35.98
+Maximum resident set size (kbytes): 148091048
+=== 23:43:51 w71b: PQT_TRANSFERS=71 PQT_ALU_LANES=48 PQT_GPU=rebuild PQT_TRACE=1
+outer proof (blake2s, 71 transfers): prepared in 71.66342117s, proved in 40.242048205s, checked in 55.73544ms, 6150396 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 6:29.39
+Maximum resident set size (kbytes): 134081028
+=== 23:50:21 h2: 2 leaves of 71 and a fold, 48 lanes
+block 0: 71 transfers, outer proof 6137788 bytes, proved in 38.209033967s
+block 1: 71 transfers, outer proof 6132156 bytes, proved in 37.56982064s
+day circuit, 2 blocks of 71 transfers (blocks made in 704.388252971s): built in 55.458764125s, ran in 2.039963845s; 283864 BLAKE2s compressions; alu 21777619 ops, witness 33010328
+day proof (blake2s, 2 blocks of 71 transfers, blowup 2^1): prepared in 18.818366929s, proved in 27.263017977s, checked in 51.299436ms, 6061334 bytes (block proofs 12269944 bytes in all)
+Elapsed (wall clock) time (h:mm:ss or m:ss): 13:31.54
+Maximum resident set size (kbytes): 134601436

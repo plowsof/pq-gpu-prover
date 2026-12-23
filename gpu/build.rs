@@ -18,6 +18,8 @@ fn main() {
         let cuda = env::var("CUDA_PATH").unwrap_or_else(|_| "/usr/local/cuda".into());
         println!("cargo:rustc-link-search=native={cuda}/lib64");
         println!("cargo:rustc-link-lib=cudart");
+        // the quotient's programs compiled at run time (driver calls are looked up through the runtime)
+        println!("cargo:rustc-link-lib=nvrtc");
     } else {
         b.cpp(true).flag("-x").flag("c++").flag("-O2").file("csrc/p3gpu.cu");
     }

@@ -111,9 +111,21 @@ where
                 core::any::type_name::<RowMajorMatrix<P::Value>>(),
                 "device tree read as another matrix type"
             );
-            return d.host().iter().map(|m| unsafe { &*(m as *const RowMajorMatrix<P::Value>).cast::<M>() }).collect();
+            return d.host().into_iter().map(|m| unsafe { &*(m as *const RowMajorMatrix<P::Value>).cast::<M>() }).collect();
         }
         prover_data.leaves.iter().collect()
+    }
+
+    fn get_matrix<'a, M: Matrix<P::Value>>(&self, prover_data: &'a Self::ProverData<M>, idx: usize) -> &'a M {
+        if let Some(d) = &prover_data.device {
+            assert_eq!(
+                core::any::type_name::<M>(),
+                core::any::type_name::<RowMajorMatrix<P::Value>>(),
+                "device tree read as another matrix type"
+            );
+            return unsafe { &*(d.host_mat(idx) as *const RowMajorMatrix<P::Value>).cast::<M>() };
+        }
+        &prover_data.leaves[idx]
     }
 
     fn get_matrix_heights<M: Matrix<P::Value>>(&self, prover_data: &Self::ProverData<M>) -> Vec<usize> {

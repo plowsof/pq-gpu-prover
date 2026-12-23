@@ -23,6 +23,10 @@ typedef uint64_t u64;
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#include <cuda.h>
+#include <nvrtc.h>
+#include <string>
+#include <vector>
 #define FN __host__ __device__ __forceinline__
 #define DEV __device__ __forceinline__
 #define CONSTMEM __constant__
@@ -443,14 +447,21 @@ struct ScaleK {
 // eight little-endian words.
 #define TD 8  // words in a tree digest
 
-CONSTMEM u32 B2_IV[8] = {0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
-                         0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u};
-CONSTMEM unsigned char B2_SIGMA[10][16] = {
-    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
-    {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4}, {7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8},
-    {9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13}, {2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9},
-    {12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11}, {13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10},
-    {6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5}, {10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0}};
+#define B2_IV_INIT                                                                                                \
+    {0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au, 0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u}
+#define B2_SIGMA_INIT                                                                                             \
+    {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3}, \
+     {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4}, {7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8}, \
+     {9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13}, {2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9}, \
+     {12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11}, {13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10}, \
+     {6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5}, {10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0}}
+CONSTMEM u32 B2_IV[8] = B2_IV_INIT;
+CONSTMEM unsigned char B2_SIGMA[10][16] = B2_SIGMA_INIT;
+#ifdef __CUDACC__
+// Host code cannot read constant memory: copies for it (b2_image on the host, p3g_b2_table_rows).
+static const u32 B2_IV_HOST[8] = B2_IV_INIT;
+static const unsigned char B2_SIGMA_HOST[10][16] = B2_SIGMA_INIT;
+#endif
 
 FN u32 rotr32(u32 x, int n) { return (x >> n) | (x << (32 - n)); }
 
@@ -509,6 +520,8 @@ struct PartRef {
     const u32* ptr;  // device memory, row-major
     u64 width;
 };
+// A part of this width is the digests of its matrix's rows, made already (TD words a row), the only part of its layer.
+#define PART_GIVEN (~0ull)
 
 // BLAKE2s of one row of a layer's matrices: 4 * (sum of widths) bytes, a whole number of words.
 DEV void hash_row(const PartRef* parts, u32 n_parts, u64 r, u32* digest) {
@@ -724,7 +737,9 @@ struct NodeK {
             return;
         }
         u32 row[TD];
-        if (i < inj_height) {
+        if (i < inj_height && n_parts == 1 && parts[0].width == PART_GIVEN) {
+            for (int j = 0; j < TD; j++) row[j] = parts[0].ptr[i * TD + j];
+        } else if (i < inj_height) {
             hash_row(parts, n_parts, i, row);
         } else {
             for (int j = 0; j < TD; j++) row[j] = 0;
@@ -924,9 +939,11 @@ static const u32* powers(Slot* c, u64 n, u32 base, u32 one) {
 // s = m_top / 2^(k-1). Those stages join only rows that differ in bits log s .. log m_top, so each group of 2^k
 // rows (at stride s) is done on its own, NTT_TILE columns at a time. Each NTT then reads and writes its data
 // ceil(log n / NTT_LOG) times instead of once per three stages.
+#ifndef NTT_LOG
 #define NTT_LOG 10
+#endif
 #ifndef NTT_TILE
-#define NTT_TILE 8
+#define NTT_TILE 16
 #endif
 #ifndef NTT_REGS
 #define NTT_REGS 1
@@ -1434,6 +1451,10 @@ FN void ext_mul(const u32* a, const u32* b, u32* c, u32 w) {
     for (int k = 0; k < QD; k++) c[k] = t[k];
 }
 
+extern "C++" {
+struct QuotientK;
+template <int NB, int NE> DEV void quotient_row(const QuotientK& k, u64 t);
+
 struct QuotientK {
     const u32* code;
     u64 n_ins;
@@ -1452,59 +1473,139 @@ struct QuotientK {
     unsigned brev;  // non-zero: sources are bit-reversed LDEs, row r at row bitrev(r, log_rows)
     unsigned log_rows;
     u64 wrap;  // rows held in main and prep: the next row of row r is row (r + next) % wrap
+    int add_out;  // non-zero: add into out instead of writing it
+    // non-zero: thread t does row bitrev(t, log_rows), so that it reads row t of each bit-reversed source (reads of
+    // neighbouring threads are neighbours); the selectors are given, and out is left, in that order too
+    unsigned tbr;
+    // non-zero: main is column by column in natural order, a chunk of rows: column x of row r0 + j at x * mpitch + j
+    // (its rows run on past the chunk by next, wrapping round); thread t does row r0 + t
+    unsigned mcol;
+    u64 r0, mpitch;
     DEV u64 src(u64 r) const { return brev ? bitrev(r, log_rows) : r; }
-    DEV void operator()(u64 r) const {
-        u32 b[Q_BASE_REGS];
-        u32 e[Q_EXT_REGS][QD];
-        u32 acc[QD];
-        for (int k = 0; k < QD; k++) acc[k] = 0;
-        u64 rn = src((r + next) % wrap);
-        u64 rc = src(r);
-        for (u64 i = 0; i < n_ins; i++) {
-            const u32* in = code + 4 * i;
-            u32 o = in[0], d = in[1], x = in[2], y = in[3];
-            switch (o) {
-            case B_MAIN: b[d] = main[(y ? rn : rc) * mw + x]; break;
-            case B_PREP: b[d] = prep[(y ? rn : rc) * pw + x]; break;
-            case B_CONST: b[d] = bconst[x]; break;
-            case B_FIRST: b[d] = sel[0][r]; break;
-            case B_LAST: b[d] = sel[1][r]; break;
-            case B_TRANS: b[d] = sel[2][r]; break;
-            case B_ADD: b[d] = madd(b[x], b[y]); break;
-            case B_SUB: b[d] = msub(b[x], b[y]); break;
-            case B_MUL: b[d] = mmul(b[x], b[y]); break;
-            case B_NEG: b[d] = msub(0, b[x]); break;
-            case E_PERM: {
-                u64 row = src((y ? r + next : r) % permh) * permw + (u64)x * QD;
-                for (int k = 0; k < QD; k++) e[d][k] = perm[row + k];
-                break;
-            }
-            case E_CONST: for (int k = 0; k < QD; k++) e[d][k] = econst[(u64)x * QD + k]; break;
-            case E_FROM_B: {
-                u32 v = b[x];
-                e[d][0] = v;
-                for (int k = 1; k < QD; k++) e[d][k] = 0;
-                break;
-            }
-            case E_ADD: for (int k = 0; k < QD; k++) e[d][k] = madd(e[x][k], e[y][k]); break;
-            case E_SUB: for (int k = 0; k < QD; k++) e[d][k] = msub(e[x][k], e[y][k]); break;
-            case E_MUL: ext_mul(e[x], e[y], e[d], w); break;
-            case E_NEG: for (int k = 0; k < QD; k++) e[d][k] = msub(0, e[x][k]); break;
-            case B_ACC: {
-                u32 v = b[x];
-                for (int k = 0; k < QD; k++) acc[k] = madd(acc[k], mmul(econst[(u64)y * QD + k], v));
-                break;
-            }
-            case E_ACC: {
-                u32 t[QD];
-                ext_mul(econst + (u64)y * QD, e[x], t, w);
-                for (int k = 0; k < QD; k++) acc[k] = madd(acc[k], t[k]);
-                break;
-            }
-            }
+    DEV void operator()(u64 t) const { quotient_row<Q_BASE_REGS, Q_EXT_REGS>(*this, t); }
+};
+
+// One row of the quotient with NB base and NE extension registers (the program must use no more).
+template <int NB, int NE> DEV void quotient_row(const QuotientK& k, u64 t) {
+    u32 b[NB];
+    u32 e[NE][QD];
+    u32 acc[QD];
+    for (int j = 0; j < QD; j++) acc[j] = 0;
+    t += k.r0;  // the row's place in the selectors and the result
+    u64 r = k.tbr ? bitrev(t, k.log_rows) : t;
+    u64 rn = k.src((r + k.next) % k.wrap);
+    u64 rc = k.src(r);
+    const u32* const* sel = k.sel;
+    for (u64 i = 0; i < k.n_ins; i++) {
+        const u32* in = k.code + 4 * i;
+        u32 o = in[0], d = in[1], x = in[2], y = in[3];
+        switch (o) {
+        case B_MAIN:
+            b[d] = k.mcol ? k.main[(u64)x * k.mpitch + (t - k.r0) + (y ? k.next : 0)] : k.main[(y ? rn : rc) * k.mw + x];
+            break;
+        case B_PREP: b[d] = k.prep[(y ? rn : rc) * k.pw + x]; break;
+        case B_CONST: b[d] = k.bconst[x]; break;
+        case B_FIRST: b[d] = sel[0][t]; break;
+        case B_LAST: b[d] = sel[1][t]; break;
+        case B_TRANS: b[d] = sel[2][t]; break;
+        case B_ADD: b[d] = madd(b[x], b[y]); break;
+        case B_SUB: b[d] = msub(b[x], b[y]); break;
+        case B_MUL: b[d] = mmul(b[x], b[y]); break;
+        case B_NEG: b[d] = msub(0, b[x]); break;
+        case E_PERM: {
+            u64 row = k.src((y ? r + k.next : r) % k.permh) * k.permw + (u64)x * QD;
+            for (int j = 0; j < QD; j++) e[d][j] = k.perm[row + j];
+            break;
         }
-        u32 inv = sel[3][r];
-        for (int k = 0; k < QD; k++) out[r * QD + k] = mmul(acc[k], inv);
+        case E_CONST: for (int j = 0; j < QD; j++) e[d][j] = k.econst[(u64)x * QD + j]; break;
+        case E_FROM_B: {
+            u32 v = b[x];
+            e[d][0] = v;
+            for (int j = 1; j < QD; j++) e[d][j] = 0;
+            break;
+        }
+        case E_ADD: for (int j = 0; j < QD; j++) e[d][j] = madd(e[x][j], e[y][j]); break;
+        case E_SUB: for (int j = 0; j < QD; j++) e[d][j] = msub(e[x][j], e[y][j]); break;
+        case E_MUL: ext_mul(e[x], e[y], e[d], k.w); break;
+        case E_NEG: for (int j = 0; j < QD; j++) e[d][j] = msub(0, e[x][j]); break;
+        case B_ACC: {
+            u32 v = b[x];
+            for (int j = 0; j < QD; j++) acc[j] = madd(acc[j], mmul(k.econst[(u64)y * QD + j], v));
+            break;
+        }
+        case E_ACC: {
+            u32 tmp[QD];
+            ext_mul(k.econst + (u64)y * QD, e[x], tmp, k.w);
+            for (int j = 0; j < QD; j++) acc[j] = madd(acc[j], tmp[j]);
+            break;
+        }
+        }
+    }
+    u32 inv = sel[3][t];
+    if (k.add_out) {
+        for (int j = 0; j < QD; j++) k.out[t * QD + j] = madd(k.out[t * QD + j], mmul(acc[j], inv));
+    } else {
+        for (int j = 0; j < QD; j++) k.out[t * QD + j] = mmul(acc[j], inv);
+    }
+}
+
+template <int NB, int NE> struct QuotientRun {
+    QuotientK k;
+    DEV void operator()(u64 t) const { quotient_row<NB, NE>(k, t); }
+};
+
+// The registers a program uses: one more than the highest index of each file.
+static void q_regs(const u32* code, u64 n_ins, unsigned* nb, unsigned* ne) {
+    unsigned b = 0, e = 0;
+    auto B = [&](u32 r) { if (r + 1 > b) b = r + 1; };
+    auto E = [&](u32 r) { if (r + 1 > e) e = r + 1; };
+    for (u64 i = 0; i < n_ins; i++) {
+        const u32* in = code + 4 * i;
+        u32 o = in[0], d = in[1], x = in[2], y = in[3];
+        switch (o) {
+        case B_MAIN: case B_PREP: case B_CONST: case B_FIRST: case B_LAST: case B_TRANS: B(d); break;
+        case B_ADD: case B_SUB: case B_MUL: B(d); B(x); B(y); break;
+        case B_NEG: B(d); B(x); break;
+        case E_PERM: case E_CONST: E(d); break;
+        case E_FROM_B: E(d); B(x); break;
+        case E_ADD: case E_SUB: case E_MUL: E(d); E(x); E(y); break;
+        case E_NEG: E(d); E(x); break;
+        case B_ACC: B(x); break;
+        case E_ACC: E(x); break;
+        default: b = Q_BASE_REGS + 1; break;
+        }
+    }
+    *nb = b;
+    *ne = e;
+}
+
+// The quotient kernel over n rows with the fewest registers the program (host copy: code) fits in: they live in
+// local memory, so fewer of them means fewer cache misses.
+static void launch_quotient(Slot* c, const QuotientK& k, u64 n, const u32* code) {
+    unsigned nb, ne;
+    q_regs(code, k.n_ins, &nb, &ne);
+    if (nb <= 32 && ne <= 16) {
+        QuotientRun<32, 16> q = {k};
+        launch(c, q, n);
+    } else if (nb <= 64 && ne <= 32) {
+        QuotientRun<64, 32> q = {k};
+        launch(c, q, n);
+    } else {
+        launch(c, k, n);
+    }
+}
+
+}  // extern "C++"
+
+// dst[t] = src[bitrev(t, log)], words words a row (bitrev is its own inverse, so this also undoes itself).
+struct BitrevRowsK {
+    const u32* src;
+    u32* dst;
+    unsigned log;
+    u64 words;
+    DEV void operator()(u64 i) const {
+        u64 t = i / words, j = i - t * words;
+        dst[i] = src[bitrev(t, log) * words + j];
     }
 };
 
@@ -1581,7 +1682,7 @@ int p3g_quotient_dev(u32 si, const u32* code, u64 n_ins, const u32* bconst, u64 
                    main, mw, prep, pw, perm, permw, rows,
                    {(const u32*)up[3].d, (const u32*)up[4].d, (const u32*)up[5].d, (const u32*)up[6].d}, w, dout,
                    1, log_rows, rows};
-    if (!c->err) launch(c, k, rows);
+    if (!c->err) launch_quotient(c, k, rows, code);
     dsync(c);
     double t2 = now_s();
     c->t[7] += t2 - t1;
@@ -1670,15 +1771,16 @@ struct Ext {
 // x_j = g * omega^bitrev(j, log_n)
 DEV u32 coset_point(u64 j, unsigned log_n, u32 g, u32 omega, u32 one) { return mmul(g, mpow(omega, bitrev(j, log_n), one)); }
 
-// weights[j] = x_j / (z - x_j), j < n
+// weights[j] = x_j / (z - x_j), j < n; x_j as coset_point, or g * omega^j with nat set
 struct BaryWeightsK {
     Ext E;
     u32 z[QD];
     u32 g, omega;
     unsigned log_n;
     u32* weights;
+    unsigned nat;
     DEV void operator()(u64 j) const {
-        u32 x = coset_point(j, log_n, g, omega, E.one);
+        u32 x = nat ? mmul(g, mpow(omega, j, E.one)) : coset_point(j, log_n, g, omega, E.one);
         u32 d[QD], di[QD];
         for (int i = 0; i < QD; i++) d[i] = z[i];
         d[0] = msub(d[0], x);
@@ -1740,6 +1842,7 @@ int p3g_bary(u32 si, const u32* m, u64 width, u64 n, u32 g, u32 omega, const u32
     wk.E = E;
     for (int i = 0; i < QD; i++) wk.z[i] = z[i];
     wk.g = g;
+    wk.nat = 0;
     wk.omega = omega;
     wk.log_n = log_n;
     wk.weights = weights;
@@ -1984,9 +2087,14 @@ void p3g_times(double* out) {
 #define B2_WIDTH (B2_MAIN + 16)
 #define B2_IMG 164
 enum { IMG_IN = 0, IMG_ROUND = 16, IMG_M = 80, IMG_MV = 96, IMG_H = 112, IMG_SCR = 120, IMG_OUT = 128, IMG_INP = 136 };
-// B2_SIGMA and B2_IV: the tables above (constant memory on a GPU).
+// B2_SIGMA and B2_IV: the tables above (constant memory on a GPU, which only device code can read).
+#if defined(__CUDACC__) && !defined(__CUDA_ARCH__)
+#define SIGMA_AT(r, i) B2_SIGMA_HOST[r][i]
+#define IV_AT(i) B2_IV_HOST[i]
+#else
 #define SIGMA_AT(r, i) B2_SIGMA[r][i]
 #define IV_AT(i) B2_IV[i]
+#endif
 // Half a quarter round on state words (a, b, c, d) = st[ia], st[ib], st[ic], st[id]; st is [row][col] flattened.
 FN void b2_half(u32* st, int ia, int ib, int ic, int id, u32 m, bool second) {
     unsigned r1 = second ? 8 : 16, r2 = second ? 7 : 12;
@@ -1996,34 +2104,34 @@ FN void b2_half(u32* st, int ia, int ib, int ic, int id, u32 m, bool second) {
     u32 b = rotr32(st[ib] ^ c, r2);
     st[ia] = a; st[ib] = b; st[ic] = c; st[id] = d;
 }
-// One round; with save set, the state after each of its four steps goes to save[0..64].
-FN void b2_round(u32* st, const u32* mv, u32* save) {
+// One round; with save set, the state after each of its four steps goes to save[0..64], word k at save[k * S].
+template <int S = 1> FN void b2_round(u32* st, const u32* mv, u32* save) {
     for (int i = 0; i < 4; i++) b2_half(st, i, 4 + i, 8 + i, 12 + i, mv[2 * i], false);
-    if (save) for (int k = 0; k < 16; k++) save[k] = st[k];
+    if (save) for (int k = 0; k < 16; k++) save[k * S] = st[k];
     for (int i = 0; i < 4; i++) b2_half(st, i, 4 + i, 8 + i, 12 + i, mv[2 * i + 1], true);
-    if (save) for (int k = 0; k < 16; k++) save[16 + k] = st[k];
+    if (save) for (int k = 0; k < 16; k++) save[(16 + k) * S] = st[k];
     for (int i = 0; i < 4; i++)
         b2_half(st, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4, mv[8 + 2 * i], false);
-    if (save) for (int k = 0; k < 16; k++) save[32 + k] = st[k];
+    if (save) for (int k = 0; k < 16; k++) save[(32 + k) * S] = st[k];
     for (int i = 0; i < 4; i++)
         b2_half(st, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4, mv[9 + 2 * i], true);
-    if (save) for (int k = 0; k < 16; k++) save[48 + k] = st[k];
+    if (save) for (int k = 0; k < 16; k++) save[(48 + k) * S] = st[k];
 }
 // The word image of row p of the compression with input inp[28].
-FN void b2_image(const u32* inp, unsigned p, u32* W) {
+template <int S = 1> FN void b2_image(const u32* inp, unsigned p, u32* W) {
     u32 st[16];
     for (int i = 0; i < 8; i++) st[i] = inp[16 + i];
     for (int i = 0; i < 4; i++) { st[8 + i] = IV_AT(i); st[12 + i] = IV_AT(4 + i) ^ inp[24 + i]; }
     u32 mv[16];
     for (unsigned r = 0; r < p; r++) {
         for (int i = 0; i < 16; i++) mv[i] = inp[SIGMA_AT(r, i)];
-        b2_round(st, mv, 0);
+        b2_round<S>(st, mv, 0);
     }
-    for (int k = 0; k < 16; k++) W[IMG_IN + k] = st[k];
+    for (int k = 0; k < 16; k++) W[(IMG_IN + k) * S] = st[k];
     for (int i = 0; i < 16; i++) mv[i] = inp[SIGMA_AT(p, i)];
-    b2_round(st, mv, W + IMG_ROUND);
-    for (int i = 0; i < 16; i++) { W[IMG_M + i] = inp[i]; W[IMG_MV + i] = mv[i]; }
-    for (int i = 0; i < 8; i++) W[IMG_H + i] = inp[16 + i];
+    b2_round<S>(st, mv, W + IMG_ROUND * S);
+    for (int i = 0; i < 16; i++) { W[(IMG_M + i) * S] = inp[i]; W[(IMG_MV + i) * S] = mv[i]; }
+    for (int i = 0; i < 8; i++) W[(IMG_H + i) * S] = inp[16 + i];
     u32 scr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (p == 0) {
         for (int w = 0; w < 4; w++) { scr[w] = inp[24 + w]; scr[4 + w] = inp[w]; }
@@ -2034,12 +2142,12 @@ FN void b2_image(const u32* inp, unsigned p, u32* W) {
     }
     if (p == B2_ROWS - 1)
         for (int i = 0; i < 4; i++) { scr[i] = st[8 + i]; scr[4 + i] = st[i] ^ st[8 + i]; }
-    for (int k = 0; k < 8; k++) W[IMG_SCR + k] = scr[k];
+    for (int k = 0; k < 8; k++) W[(IMG_SCR + k) * S] = scr[k];
     for (int w = 0; w < 8; w++) {
         u32 x = w < 4 ? scr[4 + w] : st[4 + (w - 4)] ^ st[12 + (w - 4)];
-        W[IMG_OUT + w] = inp[16 + w] ^ x;
+        W[(IMG_OUT + w) * S] = inp[16 + w] ^ x;
     }
-    for (int i = 0; i < 28; i++) W[IMG_INP + i] = inp[i];
+    for (int i = 0; i < 28; i++) W[(IMG_INP + i) * S] = inp[i];
 }
 // Column codes: image word << 6 | kind, kind 0..31 a bit, 32 the low half, 33 the high half, 34 zero.
 static unsigned short g_cmap[B2_ROWS][B2_WIDTH];
@@ -2075,28 +2183,45 @@ static void b2_cmap_build(void) {
         }
     }
 }
-FN u32 b2_cell(unsigned short code, const u32* W, u32 one, u32 r2) {
+FN u32 b2_cell(unsigned short code, const u32* W, u32 one, u32 r2, unsigned stride = 1) {
     unsigned kind = code & 63;
-    u32 v = W[code >> 6];
+    u32 v = W[(code >> 6) * stride];
     if (kind < 32) return (v >> kind) & 1 ? one : 0;
     if (kind == 32) return mmul(v & 0xffff, r2);
     if (kind == 33) return mmul(v >> 16, r2);
     return 0;
 }
 #ifdef __CUDACC__
-__global__ void b2_trace_kernel(const u32* in, u64 rows, u32* out, const unsigned short* cmap, u32 one, u32 r2,
-                                unsigned c0 = 0, unsigned cw = B2_WIDTH) {
-    __shared__ u32 img[8][B2_IMG];
+// Each warp makes 32 rows: every lane builds one row's image in shared memory (word k of lane l's at
+// k * B2_WS + l), then the warp writes the rows' cells, neighbouring lanes on neighbouring columns.
+#define B2_WS 33
+#define B2_WARPS 2
+__global__ void __launch_bounds__(32 * B2_WARPS) b2_trace_kernel(const u32* in, u64 rows, u32* out,
+                                                                const unsigned short* cmap, u32 one, u32 r2,
+                                                                unsigned c0 = 0, unsigned cw = B2_WIDTH) {
+    __shared__ u32 sh[B2_WARPS][B2_IMG * B2_WS];
     unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    u64 r = (u64)blockIdx.x * 8 + warp;
-    if (r >= rows) return;
-    u64 op = r / B2_ROWS;
-    unsigned p = (unsigned)(r - op * B2_ROWS);
-    if (lane == 0) b2_image(in + op * 28, p, img[warp]);
+    u32* img = sh[warp];
+    u64 r0 = ((u64)blockIdx.x * B2_WARPS + warp) * 32;
+    if (r0 >= rows) return;
+    u64 r = r0 + lane;
+    if (r < rows) {
+        u64 op = r / B2_ROWS;
+        b2_image<B2_WS>(in + op * 28, (unsigned)(r - op * B2_ROWS), img + lane);
+    }
     __syncwarp();
-    const unsigned short* m = cmap + p * B2_WIDTH + c0;
-    u32* o = out + r * cw;
-    for (unsigned c = lane; c < cw; c += 32) o[c] = b2_cell(m[c], img[warp], one, r2);
+    unsigned nr = rows - r0 < 32 ? (unsigned)(rows - r0) : 32;
+    for (unsigned k = 0; k < nr; k++) {
+        u64 rk = r0 + k;
+        const unsigned short* m = cmap + (unsigned)(rk % B2_ROWS) * B2_WIDTH + c0;
+        u32* o = out + rk * cw;
+        for (unsigned c = lane; c < cw; c += 32) o[c] = b2_cell(m[c], img + k, one, r2, B2_WS);
+    }
+}
+static void b2_trace(cudaStream_t st, const u32* in, u64 rows, u32* out, const unsigned short* cmap, u32 one, u32 r2,
+                     unsigned c0 = 0, unsigned cw = B2_WIDTH) {
+    b2_trace_kernel<<<(unsigned)((rows + 32 * B2_WARPS - 1) / (32 * B2_WARPS)), 32 * B2_WARPS, 0, st>>>(
+        in, rows, out, cmap, one, r2, c0, cw);
 }
 #endif
 
@@ -2136,7 +2261,7 @@ int p3g_blake2s_table(u32 si, const u32* inputs, u64 n_ops, u64 height, unsigned
     h2d_direct(c, din, inputs, n_ops * 28 * 4);
     if (!c->err && height > rows) dzero(c, d + rows * B2_WIDTH, (height - rows) * B2_WIDTH * 4);
     if (!c->err && rows) {
-        b2_trace_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, c->s>>>(din, rows, d, dmap, one, r2);
+        b2_trace(c->s, din, rows, d, dmap, one, r2);
         if (cudaGetLastError() != cudaSuccess) c->err = 1;
     }
     dfree(c, din);
@@ -2432,7 +2557,7 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
         unsigned cw = W - c0 < slice_cols ? W - c0 : slice_cols;
         if (h > rows) dzero(c, tmp + rows * cw, (h - rows) * cw * 4);
         if (rows) {
-            b2_trace_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, c->s>>>(din, rows, tmp, dmap, one, r2, c0, cw);
+            b2_trace(c->s, din, rows, tmp, dmap, one, r2, c0, cw);
             if (cudaGetLastError() != cudaSuccess) c->err = 1;
         }
         step("table slice");
@@ -2512,5 +2637,654 @@ int p3g_blake2s_lde(u32 si, const u32* inputs, u64 n_ops, u64 h, unsigned added_
     (void)r2; (void)slice_cols;
     return 1;  // the CPU build uses p3g_blake2s_table and p3g_lde
 #endif
+}
+}
+
+// ---- the BLAKE2s table rebuilt from its inputs, a column slice at a time (docs/rebuild-on-card.md) ----
+//
+// A prover's table that is never stored: every pass below builds column slices of it from the compression inputs
+// (on the device), extends each slice, uses it, and drops it. The card holds the inputs, one slice and its
+// extension, and what the pass produces.
+
+// The table's source: din, the n_ops compressions' inputs (28 words each, device), at h rows, extended to
+// h << added_bits rows with the coset shift and the generators of the subgroups of size h and h << added_bits.
+struct B2Src {
+    const u32* din;
+    u64 n_ops, h;
+    u32 added_bits, shift, g_small, g_big, one, r2;
+};
+
+static unsigned b2_log2(u64 x) {
+    unsigned r = 0;
+    while ((1ull << r) < x) r++;
+    return r;
+}
+
+static unsigned short* b2_dmap(Slot* c) {
+    static std::once_flag once;
+    std::call_once(once, b2_cmap_build);
+#ifdef __CUDACC__
+    static unsigned short* dmap = 0;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> g(mu);
+    if (!dmap) {
+        if (cudaMalloc(&dmap, sizeof(g_cmap)) != cudaSuccess) {
+            cudaGetLastError();
+            dmap = 0;
+            c->err = 1;
+        } else {
+            cudaMemcpy(dmap, g_cmap, sizeof(g_cmap), cudaMemcpyHostToDevice);
+        }
+    }
+    return dmap;
+#else
+    (void)c;
+    return &g_cmap[0][0];
+#endif
+}
+
+// Columns c0 .. c0 + cw of the table's LDE with blowup 2^added (added is 0 or s->added_bits): (h << added) rows by
+// cw, rows in bit-reversed order as p3g_lde makes them, on the device. The caller frees it. Null on failure. With
+// map set, the columns are those of map (laid out as g_cmap, on the device on a GPU) instead of the table's.
+// With in_place set the slice is made in the last block of the LDE's buffer, so that the LDE needs no second one.
+// With raw set it is the table itself, h rows in natural order (the trace domain), no LDE.
+static u32* b2_slice_lde(Slot* c, const B2Src* s, unsigned added, unsigned c0, unsigned cw,
+                         const unsigned short* map = 0, bool in_place = false, bool raw = false) {
+    const unsigned short* dmap = map ? map : b2_dmap(c);
+    if (c->err) return 0;
+    unsigned log_h = b2_log2(s->h);
+    u64 rows = s->n_ops * B2_ROWS;
+    u64 big = s->h << added;
+    u32* base = 0;
+    u32* d;
+#ifdef __CUDACC__
+    if (in_place && added) {
+        base = (u32*)dalloc(c, big * cw * 4);
+        d = base ? base + (big - s->h) * cw : 0;
+    } else
+#endif
+        d = (u32*)dalloc(c, s->h * cw * 4);
+    if (!d) return 0;
+    if (s->h > rows) dzero(c, d + rows * cw, (s->h - rows) * cw * 4);
+#ifdef __CUDACC__
+    if (rows && !c->err) {
+        b2_trace(c->s, s->din, rows, d, dmap, s->one, s->r2, c0, cw);
+        if (cudaGetLastError() != cudaSuccess) c->err = 1;
+    }
+#else
+    {
+        u32 img[B2_IMG];
+        for (u64 r = 0; r < rows; r++) {
+            u64 op = r / B2_ROWS;
+            unsigned p = (unsigned)(r % B2_ROWS);
+            b2_image(s->din + op * 28, p, img);
+            for (unsigned col = 0; col < cw; col++) d[r * cw + col] = b2_cell(dmap[p * B2_WIDTH + c0 + col], img, s->one, s->r2);
+        }
+    }
+#endif
+    if (c->err) {
+        dfree(c, base ? base : d);
+        return 0;
+    }
+    if (raw) return d;
+    u32 gb = added ? s->g_big : s->g_small;
+    u32* out = lde_kernels(c, d, base, s->h, cw, log_h, added, s->shift, s->g_small, gb, s->one);  // frees d
+    if (c->err) {
+        dfree(c, out);
+        return 0;
+    }
+    return out;
+}
+
+static unsigned b2_slice_width(unsigned slice_cols) {
+    slice_cols = slice_cols / 16 * 16;
+    return slice_cols == 0 || slice_cols > B2_WIDTH ? B2_WIDTH : slice_cols;
+}
+
+static double g_b2_seconds = 0;
+static u64 g_b2_passes = 0;
+static std::mutex g_b2_mu;
+static void b2_note(const char* what, const B2Src* s, unsigned cw, double t0) {
+    double t = now_s() - t0;
+    {
+        std::lock_guard<std::mutex> g(g_b2_mu);
+        g_b2_seconds += t;
+        g_b2_passes++;
+    }
+    if (getenv("P3GPU_PROFILE") || getenv("P3GPU_STATS"))
+        fprintf(stderr, "rebuilt BLAKE2s table 2^%u x %u, %u-column slices, %s: %.3f s\n", b2_log2(s->h << s->added_bits),
+                B2_WIDTH, cw, what, t);
+}
+
+struct GatherRowsK {
+    const u32* m;
+    u64 cw;
+    const u64* rows;
+    u32* out;
+    u64 W, c0;
+    DEV void operator()(u64 i) const {
+        u64 r = i / cw, col = i - r * cw;
+        out[r * W + c0 + col] = m[rows[r] * cw + col];
+    }
+};
+
+// acc[j] += sum over the slice's columns c of ap[c] * m[j][c], ap: cw extension values (QD words each). One
+// thread a word of acc: the QD threads of a row read the same words, so a warp reads QD times fewer rows.
+struct AccRowsK {
+    const u32* m;
+    u64 cw;
+    const u32* ap;
+    u32* acc;
+    DEV void operator()(u64 i) const {
+        u64 j = i / QD;
+        unsigned k = (unsigned)(i % QD);
+        u32 a = acc[i];
+        const u32* row = m + j * cw;
+        for (u64 c = 0; c < cw; c++) a = madd(a, mmul(ap[c * QD + k], row[c]));
+        acc[i] = a;
+    }
+};
+
+extern "C" {
+// Rows `rows` (n of them) of the table itself, not extended, made on the CPU from the inputs (host): n * B2_WIDTH
+// words into out. To check a prover's table against its inputs.
+void p3g_b2_table_rows(const u32* inputs, u64 n_ops, const u64* rows, u64 n, u32 one, u32 r2, u32* out) {
+    static std::once_flag once;
+    std::call_once(once, b2_cmap_build);
+    u32 img[B2_IMG];
+    for (u64 i = 0; i < n; i++) {
+        u64 r = rows[i];
+        u32* o = out + i * B2_WIDTH;
+        if (r >= n_ops * B2_ROWS) {
+            memset(o, 0, B2_WIDTH * 4);
+            continue;
+        }
+        u64 op = r / B2_ROWS;
+        unsigned p = (unsigned)(r % B2_ROWS);
+        b2_image(inputs + op * 28, p, img);
+        for (unsigned col = 0; col < B2_WIDTH; col++) o[col] = b2_cell(g_cmap[p][col], img, one, r2);
+    }
+}
+
+// The leaf digests of the LDE: every slice absorbed into each row's BLAKE2s state, left for the slot's next
+// p3g_tree as p3g_give_leaves does. Non-zero on failure.
+int p3g_b2_leaves(u32 si, const B2Src* s, unsigned slice_cols) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
+    u64 big = s->h << s->added_bits;
+    u32* st = (u32*)dalloc(c, big * TD * 4);
+    for (unsigned c0 = 0; c0 < W && !c->err; c0 += sw) {
+        unsigned cw = W - c0 < sw ? W - c0 : sw;
+        u32* m = b2_slice_lde(c, s, s->added_bits, c0, cw);
+        if (!m) break;
+#ifdef __CUDACC__
+        if (cw % 4 == 0 && ((uintptr_t)m & 15) == 0) {
+            absorb_staged_kernel<<<(unsigned)((big + LEAF_ROWS - 1) / LEAF_ROWS), LEAF_ROWS, 0, c->s>>>(m, cw, big, c0,
+                                                                                                       W, st);
+            if (cudaGetLastError() != cudaSuccess) c->err = 1;
+        } else
+#endif
+        {
+            AbsorbK k = {m, cw, c0, W, st};
+            launch(c, k, big);
+        }
+        dfree(c, m);
+    }
+    dsync(c);
+    if (c->err) {
+        dfree(c, st);
+        dsync(c);
+        return 1;
+    }
+    c->leaves = st;
+    b2_note("leaves", s, sw, t0);
+    return 0;
+}
+
+// Rows `rows` (n of them, host) of the LDE, all B2_WIDTH columns: n * B2_WIDTH words into out (host).
+int p3g_b2_rows(u32 si, const B2Src* s, unsigned slice_cols, const u64* rows, u64 n, u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
+    u64* drows = (u64*)dalloc(c, (n ? n : 1) * 8);
+    h2d(c, drows, rows, n * 8);
+    u32* dout = (u32*)dalloc(c, (n ? n : 1) * W * 4);
+    for (unsigned c0 = 0; c0 < W && !c->err && n; c0 += sw) {
+        unsigned cw = W - c0 < sw ? W - c0 : sw;
+        u32* m = b2_slice_lde(c, s, s->added_bits, c0, cw);
+        if (!m) break;
+        GatherRowsK k = {m, cw, drows, dout, W, c0};
+        launch(c, k, n * cw);
+        dfree(c, m);
+    }
+    if (!c->err) d2h(c, out, dout, n * W * 4);
+    dsync(c);
+    dfree(c, drows);
+    dfree(c, dout);
+    if (!c->err) b2_note("rows", s, sw, t0);
+    return c->err;
+}
+
+// For the first h rows of the LDE (the table on the coset, bit-reversed), p3g_bary of every column at each of the
+// n_z points zs (QD words each): n_z * B2_WIDTH extension values into out (host), point by point. The weights
+// x_j / (z - x_j) are made once for each point, not again for each slice. With raw set the sums are over the table
+// itself, on the trace domain (x_j = omega^j, no LDE), which the caller scales to the coset's.
+int p3g_b2_bary(u32 si, const B2Src* s, unsigned slice_cols, u32 g, u32 omega, const u32* zs, u64 n_z,
+                const u32* frob, u32 w, u32* out, u32 raw) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
+    u64 n = s->h;
+    unsigned log_n = b2_log2(n);
+    u64 chunks = (n + BARY_CHUNK - 1) / BARY_CHUNK;
+    Ext E;
+    E.w = w;
+    E.one = s->one;
+    for (int i = 0; i < QD; i++) E.frob[i] = frob[i];
+    u32* weights = (u32*)dalloc(c, (n_z ? n_z : 1) * n * QD * 4);
+    for (u64 p = 0; p < n_z && !c->err; p++) {
+        BaryWeightsK wk;
+        wk.E = E;
+        for (int i = 0; i < QD; i++) wk.z[i] = zs[p * QD + i];
+        wk.g = raw ? s->one : g;
+        wk.nat = raw ? 1 : 0;
+        wk.omega = omega;
+        wk.log_n = log_n;
+        wk.weights = weights + p * n * QD;
+        launch(c, wk, n);
+    }
+    u32* partial = (u32*)dalloc(c, chunks * sw * QD * 4);
+    u32* dout = (u32*)dalloc(c, (n_z ? n_z : 1) * W * QD * 4);
+    for (unsigned c0 = 0; c0 < W && !c->err; c0 += sw) {
+        unsigned cw = W - c0 < sw ? W - c0 : sw;
+        u32* m = b2_slice_lde(c, s, 0, c0, cw, 0, false, raw != 0);
+        if (!m) break;
+        for (u64 p = 0; p < n_z && !c->err; p++) {
+            BaryPartialK pk = {m, cw, n, weights + p * n * QD, partial};
+            launch(c, pk, chunks * cw);
+            BarySumK sk = {partial, cw, chunks, dout + (p * W + c0) * QD};
+            launch(c, sk, cw);
+        }
+        dfree(c, m);
+    }
+    if (!c->err) d2h(c, out, dout, n_z * W * QD * 4);
+    dsync(c);
+    dfree(c, weights);
+    dfree(c, partial);
+    dfree(c, dout);
+    dsync(c);
+    if (!c->err) b2_note("opening sums", s, sw, t0);
+    return c->err;
+}
+
+// For every row j of the LDE, sum over all B2_WIDTH columns i of alpha_pows[i] * row_j[i] (alpha_pows: host,
+// B2_WIDTH extension values): (h << added_bits) extension values, left on the device in *acc (freed by the caller
+// with p3g_free). Non-zero on failure. With raw set the sums are made over the table itself (the trace domain) and
+// then extended, eight columns in place of the table's: the same values, as the sums are linear.
+int p3g_b2_acc(u32 si, const B2Src* s, unsigned slice_cols, const u32* alpha_pows, u32** acc, u32 raw) {
+    Slot* c = slot(si);
+    c->err = 0;
+    *acc = 0;
+    double t0 = now_s();
+    unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
+    u64 big = s->h << s->added_bits, n = raw ? s->h : big;
+    u32* dap = (u32*)dalloc(c, (u64)W * QD * 4);
+    h2d(c, dap, alpha_pows, (u64)W * QD * 4);
+    u32* a = (u32*)dalloc(c, n * QD * 4);
+    if (a) dzero(c, a, n * QD * 4);
+    for (unsigned c0 = 0; c0 < W && !c->err; c0 += sw) {
+        unsigned cw = W - c0 < sw ? W - c0 : sw;
+        u32* m = b2_slice_lde(c, s, raw ? 0 : s->added_bits, c0, cw, 0, false, raw != 0);
+        if (!m) break;
+        AccRowsK k = {m, cw, dap + (u64)c0 * QD, a};
+        launch(c, k, n * QD);
+        dfree(c, m);
+    }
+    if (raw && !c->err && a) {
+        // the sums' eight columns extended as the table's are (lde_kernels frees a)
+        a = lde_kernels(c, a, 0, s->h, QD, b2_log2(s->h), s->added_bits, s->shift, s->g_small,
+                        s->added_bits ? s->g_big : s->g_small, s->one);
+    }
+    dsync(c);
+    dfree(c, dap);
+    if (c->err) {
+        dfree(c, a);
+        dsync(c);
+        return 1;
+    }
+    *acc = a;
+    b2_note("row sums for the reduction", s, sw, t0);
+    return 0;
+}
+
+// The whole LDE, (h << added_bits) * B2_WIDTH words, into out (host). Only for small tables (tests).
+int p3g_b2_download(u32 si, const B2Src* s, unsigned slice_cols, u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    unsigned W = B2_WIDTH, sw = b2_slice_width(slice_cols);
+    u64 big = s->h << s->added_bits;
+    u32* tmp = (u32*)malloc(big * sw * 4);
+    if (!tmp) return 1;
+    for (unsigned c0 = 0; c0 < W && !c->err; c0 += sw) {
+        unsigned cw = W - c0 < sw ? W - c0 : sw;
+        u32* m = b2_slice_lde(c, s, s->added_bits, c0, cw);
+        if (!m) break;
+        d2h(c, tmp, m, big * cw * 4);
+        dsync(c);
+        dfree(c, m);
+        if (c->err) break;
+        for (u64 r = 0; r < big; r++) memcpy(out + r * W + c0, tmp + r * cw, (size_t)cw * 4);
+    }
+    dsync(c);
+    free(tmp);
+    if (!c->err) b2_note("download", s, sw, t0);
+    return c->err;
+}
+
+// The quotient of a rebuilt table's AIR, a group of its constraints at a time (docs/rebuild-on-card.md). Group g
+// reads the table's columns gcols[gcol_off[g] .. gcol_off[g + 1]], which its program (instructions
+// code_off[g] .. code_off[g + 1] of code, 4 words each) reads as columns 0, 1, ...: those columns are rebuilt and
+// extended, the program runs over every row of the quotient domain and adds its share into the quotient, and the
+// columns are dropped. The constants, the selectors (host) and prep and perm (device, bit-reversed LDEs as in
+// p3g_quotient_dev, or null) are shared by every group. rows extension values into out (host).
+#ifdef __CUDACC__
+// Driver calls for compiled programs, looked up through the runtime so that nothing links libcuda.
+struct Drv {
+    CUresult (*load)(CUmodule*, const void*);
+    CUresult (*get)(CUfunction*, CUmodule, const char*);
+    CUresult (*run)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void**,
+                    void**);
+};
+static const Drv* drv() {
+    static Drv d;
+    static bool ok = false;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        void *a = 0, *b = 0, *c = 0;
+        cudaGetDriverEntryPoint("cuModuleLoadData", &a, cudaEnableDefault);
+        cudaGetDriverEntryPoint("cuModuleGetFunction", &b, cudaEnableDefault);
+        cudaGetDriverEntryPoint("cuLaunchKernel", &c, cudaEnableDefault);
+        d.load = (CUresult(*)(CUmodule*, const void*))a;
+        d.get = (CUresult(*)(CUfunction*, CUmodule, const char*))b;
+        d.run = (CUresult(*)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,
+                             void**, void**))c;
+        ok = a && b && c;
+    });
+    return ok ? &d : 0;
+}
+#endif
+// Compiles src (CUDA C whose kernels are q0 .. q{n-1}) for this device with NVRTC, or loads the cubin from cache (a
+// file path, may be null; written after a compile), and puts the n kernels in fns. Non-zero on failure.
+int p3g_jit_build(const char* src, u32 n, const char* cache, void** fns, double* compile_seconds) {
+    *compile_seconds = 0;
+#ifdef __CUDACC__
+    std::vector<char> bin;
+    if (cache) {
+        if (FILE* f = fopen(cache, "rb")) {
+            fseek(f, 0, SEEK_END);
+            long len = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (len > 0) {
+                bin.resize((size_t)len);
+                if (fread(bin.data(), 1, bin.size(), f) != bin.size()) bin.clear();
+            }
+            fclose(f);
+        }
+    }
+    if (bin.empty()) {
+        double t0 = now_s();
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceProp pr;
+        if (cudaGetDeviceProperties(&pr, dev) != cudaSuccess) return 1;
+        char arch[48];
+        snprintf(arch, sizeof arch, "--gpu-architecture=sm_%d%d", pr.major, pr.minor);
+        nvrtcProgram prog;
+        if (nvrtcCreateProgram(&prog, src, "quotient.cu", 0, 0, 0) != NVRTC_SUCCESS) return 1;
+        const char* opts[] = {arch, "--std=c++14"};
+        nvrtcResult r = nvrtcCompileProgram(prog, 2, opts);
+        if (r != NVRTC_SUCCESS) {
+            size_t ls = 0;
+            nvrtcGetProgramLogSize(prog, &ls);
+            std::string log(ls, '\0');
+            nvrtcGetProgramLog(prog, &log[0]);
+            fprintf(stderr, "pq-gpu-prover: compiling the quotient failed: %.2000s\n", log.c_str());
+            nvrtcDestroyProgram(&prog);
+            return 1;
+        }
+        size_t bs = 0;
+        nvrtcGetCUBINSize(prog, &bs);
+        bin.resize(bs);
+        nvrtcGetCUBIN(prog, bin.data());
+        nvrtcDestroyProgram(&prog);
+        *compile_seconds = now_s() - t0;
+        if (cache && bs) {
+            std::string tmp = std::string(cache) + ".tmp";
+            if (FILE* f = fopen(tmp.c_str(), "wb")) {
+                bool ok = fwrite(bin.data(), 1, bin.size(), f) == bin.size();
+                if (fclose(f) == 0 && ok) rename(tmp.c_str(), cache);
+            }
+        }
+    }
+    cudaFree(0);  // the runtime's context, current on this thread
+    const Drv* d = drv();
+    CUmodule mod;
+    if (!d || d->load(&mod, bin.data()) != CUDA_SUCCESS) return 1;
+    for (u32 i = 0; i < n; i++) {
+        char name[24];
+        snprintf(name, sizeof name, "q%u", i);
+        CUfunction f;
+        if (d->get(&f, mod, name) != CUDA_SUCCESS) return 1;
+        fns[i] = (void*)f;
+    }
+    return 0;
+#else
+    (void)src; (void)n; (void)cache; (void)fns;
+    return 1;
+#endif
+}
+
+#ifdef __CUDACC__
+__global__ void colnat_kernel(const u32* src, u32* dst, unsigned log, unsigned w, u64 r0, u64 n, u64 pitch) {
+    __shared__ u32 tile[32][33];
+    u64 j0 = (u64)blockIdx.x * 32, mask = (1ull << log) - 1;
+    unsigned c0 = blockIdx.y * 32, tx = threadIdx.x, ty = threadIdx.y;
+    for (unsigned j = ty; j < 32; j += 8)
+        if (j0 + j < n && c0 + tx < w) tile[j][tx] = src[bitrev((r0 + j0 + j) & mask, log) * w + c0 + tx];
+    __syncthreads();
+    for (unsigned j = ty; j < 32; j += 8)
+        if (c0 + j < w && j0 + tx < n) dst[(u64)(c0 + j) * pitch + j0 + tx] = tile[tx][j];
+}
+#endif
+// dst[k * pitch + j] = src[bitrev((r0 + j) mod 2^log, log) * w + k] for j < n: rows r0 .. r0 + n of a bit-reversed
+// matrix of 2^log rows and w columns, as columns in natural order.
+static void colnat(Slot* c, const u32* src, u32* dst, unsigned log, unsigned w, u64 r0, u64 n, u64 pitch) {
+    if (c->err) return;
+#ifdef __CUDACC__
+    dim3 grid((unsigned)((n + 31) / 32), (w + 31) / 32), block(32, 8);
+    colnat_kernel<<<grid, block, 0, c->s>>>(src, dst, log, w, r0, n, pitch);
+    if (cudaGetLastError() != cudaSuccess) c->err = 1;
+#else
+    u64 mask = (1ull << log) - 1;
+    for (u64 j = 0; j < n; j++)
+        for (unsigned k = 0; k < w; k++) dst[(u64)k * pitch + j] = src[bitrev((r0 + j) & mask, log) * w + k];
+#endif
+}
+
+// jit, if not null: each group's program compiled (p3g_jit_build), used in place of the interpreter.
+int p3g_b2_quotient(u32 si, const B2Src* s, u32 n_groups, const u32* gcols, const u64* gcol_off, const u32* code,
+                    const u64* code_off, const u32* bconst, u64 n_bconst, const u32* econst, u64 n_econst, u64 rows,
+                    u64 next, const u32* prep, u64 pw, const u32* perm, u64 permw, const u32* const* sel, u32 w,
+                    u32* out, void* const* jit) {
+    Slot* c = slot(si);
+    c->err = 0;
+    double t0 = now_s();
+    b2_dmap(c);  // makes g_cmap
+    if (c->err || rows > (s->h << s->added_bits)) return 1;
+    u64 n_ins = code_off[n_groups];
+    struct Up { const void* h; u64 bytes; void* d; } up[7] = {
+        {code, n_ins * 16}, {bconst, n_bconst * 4}, {econst, n_econst * QD * 4},
+        {sel[0], rows * 4}, {sel[1], rows * 4}, {sel[2], rows * 4}, {sel[3], rows * 4},
+    };
+    for (int i = 0; i < 7; i++) {
+        up[i].d = dalloc(c, up[i].bytes);
+        if (up[i].bytes) h2d(c, up[i].d, up[i].h, up[i].bytes);
+    }
+    unsigned log_rows = b2_log2(rows);
+    // Each group's columns are laid out one after another in natural order, so that neighbouring threads (rows) read
+    // neighbouring words. With P3GPU_QUOTIENT_ROWMAJOR set they stay as the LDE leaves them, and threads take rows
+    // in bit-reversed order instead, with the selectors and the result in that order too.
+    static const bool rowmajor = getenv("P3GPU_QUOTIENT_ROWMAJOR") != 0;
+    for (int i = 3; i < 7 && !c->err && rowmajor; i++) {
+        u32* t = (u32*)dalloc(c, rows * 4);
+        BitrevRowsK pk = {(const u32*)up[i].d, t, log_rows, 1};
+        if (!c->err) launch(c, pk, rows);
+        dfree(c, up[i].d);
+        up[i].d = t;
+    }
+    u32* dout = (u32*)dalloc(c, rows * QD * 4);
+    if (dout) dzero(c, dout, rows * QD * 4);
+    unsigned short* hmap = (unsigned short*)calloc(B2_ROWS * B2_WIDTH, sizeof(unsigned short));
+#ifdef __CUDACC__
+    unsigned short* map = (unsigned short*)dalloc(c, B2_ROWS * B2_WIDTH * sizeof(unsigned short));
+#else
+    unsigned short* map = hmap;
+#endif
+    double t_lde = 0, t_lay = 0;
+    u64 cols = 0;
+    // rows a chunk (P3GPU_QUOTIENT_CHUNK, default 2^20); laying out is timed only under P3GPU_PROFILE
+    static const u64 chunk = getenv("P3GPU_QUOTIENT_CHUNK") ? strtoull(getenv("P3GPU_QUOTIENT_CHUNK"), 0, 10) : 1ull << 20;
+    static const bool prof_lay = getenv("P3GPU_PROFILE") != 0;
+    for (u32 g = 0; g < n_groups && !c->err && hmap; g++) {
+        u64 k0 = gcol_off[g], gw = gcol_off[g + 1] - k0;
+        u32* m = 0;
+        if (gw) {
+            for (unsigned p = 0; p < B2_ROWS; p++)
+                for (u64 k = 0; k < gw; k++) hmap[p * B2_WIDTH + k] = g_cmap[p][gcols[k0 + k]];
+#ifdef __CUDACC__
+            dsync(c);  // the last group's map is no longer read
+            h2d_direct(c, map, hmap, B2_ROWS * B2_WIDTH * sizeof(unsigned short));
+#endif
+            double t1 = now_s();
+            m = b2_slice_lde(c, s, s->added_bits, 0, (unsigned)gw, map, !rowmajor);
+            dsync(c);
+            t_lde += now_s() - t1;
+            if (!m) break;
+            cols += gw;
+        }
+        QuotientK k = {(const u32*)up[0].d + code_off[g] * 4, code_off[g + 1] - code_off[g], (const u32*)up[1].d,
+                       (const u32*)up[2].d, rows, next, m, gw, prep, pw, perm, permw, rows,
+                       {(const u32*)up[3].d, (const u32*)up[4].d, (const u32*)up[5].d, (const u32*)up[6].d}, w, dout,
+                       1, log_rows, rows, 1, rowmajor ? 1u : 0u, rowmajor ? 0u : 1u, 0, 0};
+        if (rowmajor || !gw) {
+            if (!c->err) launch_quotient(c, k, rows, code + code_off[g] * 4);
+        } else {
+            // in chunks of rows, each laid out column by column first
+            u64 ch = rows < chunk ? rows : chunk;
+            k.mpitch = ch + next;
+            u32* mt = (u32*)dalloc(c, k.mpitch * gw * 4);
+            k.main = mt;
+            for (u64 r0 = 0; r0 < rows && !c->err && mt; r0 += ch) {
+                double t1 = now_s();
+                colnat(c, m, mt, log_rows, (unsigned)gw, r0, ch + next, k.mpitch);
+                if (prof_lay) {
+                    dsync(c);
+                    t_lay += now_s() - t1;
+                }
+                k.r0 = r0;
+#ifdef __CUDACC__
+                if (jit && !c->err) {
+                    const u32* mp = mt;
+                    const u32 *s0 = (const u32*)up[3].d, *s1 = (const u32*)up[4].d, *s2 = (const u32*)up[5].d,
+                              *s3 = (const u32*)up[6].d, *bc = (const u32*)up[1].d, *ec = (const u32*)up[2].d;
+                    u64 pitch = k.mpitch, rr = r0, nn = ch, nx = next, nr = rows;
+                    unsigned lr = log_rows;
+                    void* args[] = {&mp, &pitch, &prep, &pw, &perm, &permw, &s0, &s1, &s2, &s3, &bc, &ec, &w, &dout,
+                                    &rr, &nn, &nx, &nr, &lr};
+                    const Drv* d = drv();
+                    if (!d || d->run((CUfunction)jit[g], (unsigned)((ch + 127) / 128), 1, 1, 128, 1, 1, 0,
+                                     (CUstream)c->s, args, 0) != CUDA_SUCCESS)
+                        c->err = 1;
+                    continue;
+                }
+#endif
+                if (!c->err) launch_quotient(c, k, ch, code + code_off[g] * 4);
+            }
+            if (!mt) c->err = 1;
+            dsync(c);
+            dfree(c, mt);
+        }
+        dsync(c);
+        dfree(c, m);
+    }
+    if (!hmap) c->err = 1;
+    // back to the quotient domain's order
+    u32* dnat = rowmajor ? (u32*)dalloc(c, rows * QD * 4) : dout;
+    BitrevRowsK uk = {dout, dnat, log_rows, QD};
+    if (!c->err && rowmajor) launch(c, uk, rows * QD);
+    if (!c->err) d2h(c, out, dnat, rows * QD * 4);
+    dsync(c);
+    for (int i = 0; i < 7; i++) dfree(c, up[i].d);
+    dfree(c, dout);
+    if (rowmajor) dfree(c, dnat);
+#ifdef __CUDACC__
+    dfree(c, map);
+#endif
+    dsync(c);
+    free(hmap);
+    if (!c->err) {
+        double t = now_s() - t0;
+        {
+            std::lock_guard<std::mutex> gl(g_b2_mu);
+            g_b2_seconds += t;
+            g_b2_passes++;
+        }
+        if (getenv("P3GPU_PROFILE") || getenv("P3GPU_STATS"))
+            fprintf(stderr, "rebuilt BLAKE2s table 2^%u x %u, quotient over 2^%u rows by %u groups (%llu columns rebuilt): "
+                    "%.3f s, of which rebuilding %.3f s, laying out %.3f s\n", b2_log2(s->h), B2_WIDTH, log_rows, n_groups,
+                    (unsigned long long)cols, t, t_lde, t_lay);
+    }
+    return c->err;
+}
+
+// weights[p][j] = x_j / (z_p - x_j) for the first n points x_j = g omega^bitrev(j) of a coset, n_z points z (QD words
+// each): n_z * n extension values into out (host), for p3g_host_dot.
+int p3g_bary_weights(u32 si, u64 n, u32 g, u32 omega, const u32* zs, u64 n_z, const u32* frob, u32 w, u32 one,
+                     u32* out) {
+    Slot* c = slot(si);
+    c->err = 0;
+    Ext E;
+    E.w = w;
+    E.one = one;
+    for (int i = 0; i < QD; i++) E.frob[i] = frob[i];
+    u32* d = (u32*)dalloc(c, n * QD * 4);
+    for (u64 p = 0; p < n_z && !c->err; p++) {
+        BaryWeightsK wk;
+        wk.E = E;
+        for (int i = 0; i < QD; i++) wk.z[i] = zs[p * QD + i];
+        wk.g = g;
+        wk.nat = 0;
+        wk.omega = omega;
+        wk.log_n = b2_log2(n);
+        wk.weights = d;
+        launch(c, wk, n);
+        d2h(c, out + p * n * QD, d, n * QD * 4);
+        dsync(c);
+    }
+    dfree(c, d);
+    dsync(c);
+    return c->err;
+}
+
+// Seconds spent in the passes above and how many ran, since the start.
+void p3g_b2_stats(double* seconds, u64* passes) {
+    std::lock_guard<std::mutex> g(g_b2_mu);
+    *seconds = g_b2_seconds;
+    *passes = g_b2_passes;
 }
 }
