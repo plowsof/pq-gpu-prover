@@ -194,8 +194,8 @@ arithmetic table's needs 58 extension registers, the card's has 48). 42-transfer
 was 137.7 GB; the arithmetic table's quotient 5.5 s on the CPU, was 9.6 s. The peak is now at the permutation commit
 (83 GB sampled); the quotient step adds nothing to it. The checks of step 5 pass again.
 
-Every block size from 2 to 160 transfers is in the README. The host lowered the card's power limit to 225 W before
-those runs, so their times are not comparable with the ones above.
+Every block size from 2 to 160 transfers is in [results.md](results.md). The host lowered the card's power limit to
+225 W before those runs, so their times are not comparable with the ones above.
 
 What to cut next, for time: at 225 W the card spends 9.55 s of the 10.5 s quotient step in the BLAKE2s table's passes,
 6.7 s of it rebuilding columns, and the CPU's part takes 5.5 s beside it. Faster slices (table and extension) shorten

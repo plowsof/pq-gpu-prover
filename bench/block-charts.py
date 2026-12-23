@@ -11,21 +11,24 @@ plt.rcParams.update({"font.size": 11, "axes.edgecolor": "#bbbbbb", "axes.labelco
     "xtick.color": MUTED, "ytick.color": MUTED, "axes.spines.top": False, "axes.spines.right": False})
 
 
-def read(path):
-    """{transfers: (leaf seconds, fold seconds, peak GiB)} of the GPU runs in a log, each opened by its === line."""
+def read(path, on_cpu=False, lanes48=False):
+    """{transfers: (leaf seconds, fold seconds, peak GiB)} of the runs in a log, each opened by its === line: the
+    GPU's or the CPU's, with 28 arithmetic operations a row or 48."""
     runs = {}
     for part in open(path).read().split("\n=== ")[1:]:
-        if "Plonky3 on the CPU" in part.split("\n")[0]:
+        head = part.split("\n")[0]
+        if ("Plonky3 on the CPU" in head) != on_cpu or ("48 lanes" in head or "ALU_LANES=48" in head) != lanes48:
             continue
         gib = re.search(r"Maximum resident set size \(kbytes\): (\d+)", part)
         gib = int(gib.group(1)) / 2**20 if gib else None
         one = re.search(r"outer proof \(blake2s, (\d+) transfers\).*?proved in ([\d.]+)s", part)
-        leaves = [float(x) for x in re.findall(r"^block \d+: 40 transfers.*?proved in ([\d.]+)s", part, re.M)]
+        each = re.search(r"^block 0: (\d+) transfers", part, re.M)
+        leaves = [float(x) for x in re.findall(r"^block \d+: \d+ transfers.*?proved in ([\d.]+)s", part, re.M)]
         fold = re.search(r"^day proof .*?proved in ([\d.]+)s", part, re.M)
         if one:
             runs[int(one.group(1))] = ([float(one.group(2))], 0.0, gib)
         elif leaves and fold:
-            runs[40 * len(leaves)] = (leaves, float(fold.group(1)), gib)
+            runs[int(each.group(1)) * len(leaves)] = (leaves, float(fold.group(1)), gib)
     return runs
 
 
@@ -33,7 +36,11 @@ def read(path):
 cpu = {2: ([1.97], 0.0, 10.0), 8: ([9.29], 0.0, 39.6), 16: ([22.96], 0.0, 78.8), 24: ([52.47], 0.0, 145.7),
        42: ([95.71], 0.0, 241.6), 80: ([95.54, 95.78], 44.48, 238.2),
        160: ([94.82, 96.31, 95.70, 96.16], 95.60, 238.4)}
-gpu = read(os.path.join(here, "block-rebuild-3090.txt"))
+log = os.path.join(here, "block-rebuild-3090.txt")
+gpu = read(log)
+gpu.pop(71)  # 71 at 28 a row is slower and needs more memory than at 48, which is drawn on its own
+# leaves of 71 transfers, 48 arithmetic operations a row
+gpu71, cpu71 = read(log, lanes48=True), read(log, on_cpu=True, lanes48=True)
 BOX = "RTX 3090 (24 GB) at 225 W + AMD EPYC 7443, 23 threads, huge pages on"
 
 
@@ -65,14 +72,28 @@ def lines(ax, k, fmt, marks, above=()):
                 ax.annotate(fmt(y), (x, y), textcoords="offset points", xytext=at[:2], ha=at[2], fontsize=9, color=INK)
 
 
+def leaves71(ax, k, fmt, places):
+    """The runs with leaves of 71 transfers, as diamonds of their own."""
+    for runs, c, label in ((cpu71, CPU, "CPU, leaves of 71"), (gpu71, GPU, "GPU, leaves of 71")):
+        xs = [n for n in sorted(runs) if k(runs[n]) is not None]
+        if xs:
+            ax.plot(xs, [k(runs[n]) for n in xs], color=c, lw=0, marker="D", ms=8, mec=INK, mew=1.2, label=label, zorder=5)
+        for n in xs:
+            dx, dy, ha = places[(c, n)]
+            ax.annotate(fmt(k(runs[n])), (n, k(runs[n])), textcoords="offset points", xytext=(dx, dy), ha=ha, fontsize=9,
+                        color=INK, fontweight="bold")
+
+
 # proving time
 fig, ax = base("Proving time by block size", "seconds")
 ax.set_ylim(0, 520)
 ax.axhline(120, color=REF, lw=1, ls=(0, (5, 4)))
 ax.text(3, 126, "120 s: one Monero block", color=MUTED, fontsize=9.5)
 ax.axvline(42, color=REF, lw=1, ls=(0, (2, 4)))
-ax.text(44, 500, "42: largest single proof timed;\nabove it, leaves of 40 + a fold", color=MUTED, fontsize=9.5, va="top")
-lines(ax, lambda r: sum(r[0]) + r[1], lambda y: f"{y:.0f} s" if y >= 100 else f"{y:.1f} s", (42, 80, 160))
+ax.text(44, 500, "lines: one proof up to 42,\nthen leaves of 40 + a fold", color=MUTED, fontsize=9.5, va="top")
+secs = lambda y: f"{y:.0f} s" if y >= 100 else f"{y:.1f} s"
+lines(ax, lambda r: sum(r[0]) + r[1], secs, (42, 80, 160))
+leaves71(ax, lambda r: sum(r[0]) + r[1], secs, {(GPU, 71): (0, -17, "center"), (GPU, 142): (0, -18, "center"), (CPU, 71): (10, -4, "left")})
 ax.legend(loc="upper left", bbox_to_anchor=(0.0, 0.86), frameon=False)
 foot(fig, f"Measured: {BOX}. Proving only; every proof verified.")
 fig.savefig(f"{out}/block-time.png"); plt.close(fig)
@@ -82,8 +103,9 @@ fig, ax = base("Peak host memory by block size", "GiB")
 ax.set_ylim(0, 290)
 for g in (64, 128, 256):
     ax.axhline(g, color=REF, lw=1, ls=(0, (5, 4)))
-    ax.text(120, g - 11 if g == 64 else g + 4, f"{g} GB of RAM", color=MUTED, fontsize=9.5, ha="center")
+    ax.text(112, g - 12 if g == 64 else g + 4, f"{g} GB of RAM", color=MUTED, fontsize=9.5, ha="center")
 lines(ax, lambda r: r[2], lambda y: f"{y:.0f}", (8, 16, 24, 42, 80, 160), above=(42, 80, 160))
+leaves71(ax, lambda r: r[2], lambda y: f"{y:.0f}", {(GPU, 71): (0, 10, "center"), (GPU, 142): (0, 10, "center"), (CPU, 71): (10, -4, "left")})
 ax.legend(loc="lower right", frameon=False)
 foot(fig, "Measured on the same machine type. Above 42 transfers the leaves are proved one after another, so memory stays at one\n"
           "leaf's worth. The card's own 24 GB is not counted.")
@@ -150,4 +172,5 @@ arrow(50, 11.4, 50, 8.4)
 box(35, 1.6, 30, 6.6, "white", [("One block proof, 5 MB", 12, "bold"), ("a node checks it in 30 to 45 ms", 9.5, "normal")], INK)
 foot(fig, f"Measured: {BOX}. GiB: peak host memory. Leaves proved one after another.")
 fig.savefig(f"{out}/block-tree.png"); plt.close(fig)
-print({n: (round(sum(r[0]), 2), round(r[1], 2), r[2] and round(r[2], 1)) for n, r in sorted(gpu.items())})
+for name, runs in (("gpu", gpu), ("gpu71", gpu71), ("cpu71", cpu71)):
+    print(name, {n: (round(sum(r[0]), 2), round(r[1], 2), r[2] and round(r[2], 1)) for n, r in sorted(runs.items())})

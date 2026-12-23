@@ -1,6 +1,6 @@
 # History
 
-How the numbers in the [README](../README.md) came about: every attempt, kept or not, oldest first. The README holds
+How the numbers in [results.md](results.md) came about: every attempt, kept or not, oldest first. That page holds
 the current results only. All measured; "metric" and box are given for each table.
 
 ## One table: extension and commit
@@ -141,9 +141,9 @@ extensions in host memory.
 
 ## Block sizes before the copies were removed
 
-The same as the README's table one version earlier (pq-gpu-prover bce55d3), on the same box, 22 December 2026. The
-power limit fell to 225 W during it: the rows up to 42 transfers and the two leaves of 80 ran before that, the fold of
-80 and all of 160 after. Its log is `bench/block-rebuild-3090.txt` at commit 709f61d.
+The same as the table in [results.md](results.md) one version earlier (pq-gpu-prover bce55d3), on the same box, 22
+December 2026. The power limit fell to 225 W during it: the rows up to 42 transfers and the two leaves of 80 ran
+before that, the fold of 80 and all of 160 after. Its log is `bench/block-rebuild-3090.txt` at commit 709f61d.
 
 | transfers | GPU | peak memory |
 |---|---|---|

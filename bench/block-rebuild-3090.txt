@@ -5,7 +5,9 @@ The host lowered the card's power limit to 225 W (default 350 W) that evening. I
 run; the step only the card does (hashing the leaves of the 2^24-row table) shows when: 3.0 s until about 22:05, 4.1 s
 from 22:07 on, so all of these runs had the lower limit.
 monero-pq-regtest tests/recursion.rs (--features d8,cuda), as in block-scaling-3090.txt, with PQT_GPU=rebuild:
-pq-gpu-prover 64bf563, Plonky3-recursion fork 5b39900a (the circuit hands over the table's 16 bus columns).
+pq-gpu-prover 64bf563 (846e320 for the runs of 71 transfers, which works the same on these tables), Plonky3-recursion
+fork 5b39900a (the circuit hands over the table's 16 bus columns).
+Arithmetic operations packed a row: 28 (PQT_ALU_LANES), 48 where it says so.
 The quotient's programs were compiled by an earlier run. Peak memory: /usr/bin/time maximum resident set, in KiB.
 === 22:41:59 r42p: PQT_GPU=rebuild PQT_TRACE=1
 outer proof (blake2s, 42 transfers): prepared in 43.132036134s, proved in 32.348323118s, checked in 41.983721ms, 4984251 bytes; statement 16 values
@@ -59,3 +61,18 @@ Maximum resident set size (kbytes): 253381696
 outer proof (blake2s, 42 transfers): prepared in 41.875545281s, proved in 106.375577699s, checked in 34.685393ms, 4991195 bytes; statement 16 values
 Elapsed (wall clock) time (h:mm:ss or m:ss): 5:13.37
 Maximum resident set size (kbytes): 253555548
+=== 23:37:14 w71a: PQT_TRANSFERS=71 PQT_GPU=rebuild PQT_TRACE=1
+outer proof (blake2s, 71 transfers): prepared in 74.000422697s, proved in 42.814302499s, checked in 46.184312ms, 5105051 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 6:35.98
+Maximum resident set size (kbytes): 148091048
+=== 23:43:51 w71b: PQT_TRANSFERS=71 PQT_ALU_LANES=48 PQT_GPU=rebuild PQT_TRACE=1
+outer proof (blake2s, 71 transfers): prepared in 71.66342117s, proved in 40.242048205s, checked in 55.73544ms, 6150396 bytes; statement 16 values
+Elapsed (wall clock) time (h:mm:ss or m:ss): 6:29.39
+Maximum resident set size (kbytes): 134081028
+=== 23:50:21 h2: 2 leaves of 71 and a fold, 48 lanes
+block 0: 71 transfers, outer proof 6137788 bytes, proved in 38.209033967s
+block 1: 71 transfers, outer proof 6132156 bytes, proved in 37.56982064s
+day circuit, 2 blocks of 71 transfers (blocks made in 704.388252971s): built in 55.458764125s, ran in 2.039963845s; 283864 BLAKE2s compressions; alu 21777619 ops, witness 33010328
+day proof (blake2s, 2 blocks of 71 transfers, blowup 2^1): prepared in 18.818366929s, proved in 27.263017977s, checked in 51.299436ms, 6061334 bytes (block proofs 12269944 bytes in all)
+Elapsed (wall clock) time (h:mm:ss or m:ss): 13:31.54
+Maximum resident set size (kbytes): 134601436
